@@ -86,9 +86,15 @@ typedef struct {
     guint feed_layout_idle;
     gboolean ready;
     char *last_output, *notice, *article_url, *discussion_text, *discussion_title, *updated;
-    gboolean active, queued;
+    gboolean active, queued, reading_active;
+    int reading_revision;
     Task pending;
 } App;
+
+typedef struct {
+    App *app;
+    Task task;
+} ReaderJob;
 
 static const char *feed_keys[] = {"top", "new", "best", "ask", "show", "jobs", "saved"};
 static const char *feed_names[] = {"Top", "New", "Best", "Ask HN", "Show HN", "Jobs", "Saved"};
@@ -713,6 +719,13 @@ static void bookmark(GtkWidget *widget, App *app) {
     if (result) {
         app->discussion_saved = !app->discussion_saved;
         g_free(result);
+        if (app->discussion_saved) {
+            char *argv[] = {(char *)app->backend, (char *)app->cache, "offline", id, 0};
+            GPid pid;
+            if (g_spawn_async(0, argv, 0, G_SPAWN_DO_NOT_REAP_CHILD |
+                G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, 0, 0, &pid, 0))
+                g_child_watch_add(pid, reap_child, 0);
+        }
         if (app->discussion_saved && app->username) start_account_request(app, "favorite", id, 0);
         else if (!app->discussion_saved && app->username)
             say(app, "Removed from Saved. It stays in your Hacker News Favorites.");
@@ -1014,7 +1027,55 @@ static void finished(GPid pid, gint status, gpointer data) {
     }
 }
 
+static void reader_finished(GPid pid, gint status, gpointer data) {
+    ReaderJob *job = data;
+    App *app = job->app;
+    Task task = job->task;
+    g_free(job);
+    g_spawn_close_pid(pid);
+    if (app->reading_revision == task.revision) app->reading_active = FALSE;
+    if (task.revision != app->revision) return;
+    if (status != 0) {
+        say(app, task.operation == LOAD_ARTICLE ? "Couldn’t extract the article text." : "Couldn’t load the project page.");
+        return;
+    }
+    say(app, "");
+    render(app, task.anchor);
+}
+
+static void request_reader(App *app, Task task) {
+    if (app->reading_active && app->reading_revision == task.revision) return;
+    const char *operations[] = {"sync", "hydrate", "article", "about"};
+    char *id = g_strdup_printf("%d", task.id);
+    char *page = g_strdup_printf("%d", task.page);
+    char *size = g_strdup_printf("%d", task.size);
+    char *anchor = g_strdup_printf("%d", task.anchor);
+    char *argv[] = {(char *)app->backend, (char *)app->cache, (char *)operations[task.operation],
+                    id, page, size, anchor, 0};
+    GPid pid;
+    gboolean started = g_spawn_async(0, argv, 0, G_SPAWN_DO_NOT_REAP_CHILD |
+        G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, 0, 0, &pid, 0);
+    g_free(id);
+    g_free(page);
+    g_free(size);
+    g_free(anchor);
+    if (!started) {
+        say(app, "Couldn’t start the data service.");
+        return;
+    }
+    ReaderJob *job = g_malloc(sizeof(*job));
+    job->app = app;
+    job->task = task;
+    app->reading_active = TRUE;
+    app->reading_revision = task.revision;
+    g_child_watch_add(pid, reader_finished, job);
+}
+
 static void request(App *app, Task task) {
+    if (task.operation >= LOAD_ARTICLE) {
+        request_reader(app, task);
+        return;
+    }
     if (app->active) {
         Task *copy = g_malloc(sizeof(task));
         *copy = task;
@@ -1120,7 +1181,11 @@ static void navigate(App *app, int delta) {
     /* A full page keeps one line of overlap so the reader doesn't lose their place. */
     double step = app->scroll_divisor == 1 ? page - reader_line(app, app->screen) : page / app->scroll_divisor;
     if (step < page / 4) step = page / 4;
-    gtk_adjustment_set_value(scroll, gtk_adjustment_get_value(scroll) + delta * step);
+    double target = gtk_adjustment_get_value(scroll) + delta * step;
+    double last = gtk_adjustment_get_upper(scroll) - page;
+    if (target > last) target = last;
+    if (target < 0) target = 0;
+    gtk_adjustment_set_value(scroll, target);
 }
 
 static void turn_page(GtkWidget *widget, App *app) {

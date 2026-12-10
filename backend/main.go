@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +29,7 @@ import (
 
 const apiBase = "https://hacker-news.firebaseio.com/v0/"
 const feedLimit = 60
+const fetchWorkers = 16
 
 type item struct {
 	ID          int       `json:"id"`
@@ -87,16 +90,47 @@ func commentLinks(markup string) []string {
 
 var urlChars = regexp.MustCompile(`[\x00-\x20\x7f\\]`)
 
-func plain(markup string) string {
-	text := blocks.ReplaceAllString(markup, "\n\n")
-	text = html.UnescapeString(tag.ReplaceAllString(text, ""))
-	text = strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\t' || r >= 32 && r != 127 {
+var preBlock = regexp.MustCompile(`(?is)<pre\b[^>]*>(.*?)</pre\s*>`)
+
+var lineBreak = regexp.MustCompile(`(?i)<br\b[^>]*>`)
+
+func keepPrintable(text string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' || r >= 32 && r != 127 && (r < 0x80 || r > 0x9f) {
 			return r
 		}
 		return -1
 	}, text)
+}
+
+func proseText(markup string) string {
+	text := blocks.ReplaceAllString(markup, "\n\n")
+	text = keepPrintable(html.UnescapeString(tag.ReplaceAllString(text, "")))
 	return strings.TrimSpace(emptyLines.ReplaceAllString(spaces.ReplaceAllString(text, " "), "\n\n"))
+}
+
+// codeText keeps indentation and line breaks, which proseText would collapse.
+func codeText(markup string) string {
+	markup = lineBreak.ReplaceAllString(markup, "\n")
+	text := keepPrintable(html.UnescapeString(tag.ReplaceAllString(markup, "")))
+	return strings.Trim(strings.ReplaceAll(text, "\r", ""), "\n")
+}
+
+func plain(markup string) string {
+	var parts []string
+	add := func(text string) {
+		if strings.TrimSpace(text) != "" {
+			parts = append(parts, text)
+		}
+	}
+	last := 0
+	for _, at := range preBlock.FindAllStringSubmatchIndex(markup, -1) {
+		add(proseText(markup[last:at[0]]))
+		add(codeText(markup[at[2]:at[3]]))
+		last = at[1]
+	}
+	add(proseText(markup[last:]))
+	return strings.Join(parts, "\n\n")
 }
 
 func oneLine(text string) string { return strings.Join(strings.Fields(text), " ") }
@@ -141,6 +175,13 @@ func openPublisher(ctx context.Context, address *url.URL) error {
 	defer cancel()
 	program, args := browserCommand(runtime.GOOS, address)
 	return exec.CommandContext(ctx, program, args...).Run()
+}
+
+func newAPIClient() *http.Client {
+	// Firebase speaks HTTP/2, so the clone's one multiplexed connection serves all workers; the idle pool is sized for HTTP/1.1 fallback.
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConnsPerHost = fetchWorkers
+	return &http.Client{Transport: tr, Timeout: 6 * time.Second}
 }
 
 func newArticleClient() *http.Client {
@@ -240,20 +281,30 @@ func (a app) getItem(id int) (item, bool) {
 	return load[item](a.path("items", strconv.Itoa(id)))
 }
 
-func (a app) fetchItem(ctx context.Context, id int, fresh bool) bool {
+// A fetch maxAge: refetchAlways ignores the cache, cachedOnly never refetches a cached
+// item, and any positive duration refetches items fetched longer ago than that.
+const (
+	refetchAlways time.Duration = 0
+	cachedOnly    time.Duration = -1
+)
+
+// fetchItem reports whether a copy is cached afterwards, and whether it is as fresh as maxAge
+// demands; a failed refetch leaves the stale copy available but not current.
+func (a app) fetchItem(ctx context.Context, id int, maxAge time.Duration) (have, current bool) {
 	existing, have := a.getItem(id)
-	if have && !fresh && (existing.Links != nil || !strings.Contains(existing.Text, "http")) {
-		return true
+	usable := existing.Links != nil || !strings.Contains(existing.Text, "http")
+	if have && usable && maxAge != refetchAlways && (maxAge < 0 || time.Since(existing.Fetched) <= maxAge) {
+		return true, true
 	}
 	var i *item
 	if err := a.getJSON(ctx, "item/"+strconv.Itoa(id), &i); err != nil {
-		return have
+		return have, false
 	}
 	if i == nil {
 		i = &item{ID: id, Deleted: true}
 	}
 	if i.ID != id {
-		return have
+		return have, false
 	}
 	i.Title = shorten(oneLine(plain(i.Title)), 1024)
 	i.Links = commentLinks(i.Text)
@@ -264,7 +315,10 @@ func (a app) fetchItem(ctx context.Context, id int, fresh bool) bool {
 	}
 	i.Kids = uniqueIDs(i.Kids, 2000)
 	i.Fetched = time.Now()
-	return write(a.path("items", strconv.Itoa(id)), i) == nil || have
+	if write(a.path("items", strconv.Itoa(id)), i) != nil {
+		return have, false
+	}
+	return true, true
 }
 
 func uniqueIDs(source []int, limit int) []int {
@@ -282,15 +336,18 @@ func uniqueIDs(source []int, limit int) []int {
 	return result
 }
 
-func (a app) fetchItems(ctx context.Context, ids []int, fresh bool) int {
+type fetched struct{ have, current bool }
+
+// fetchItems returns how many items are cached afterwards and how many are as fresh as maxAge demands.
+func (a app) fetchItems(ctx context.Context, ids []int, maxAge time.Duration) (have, current int) {
 	var wg sync.WaitGroup
 	jobs := make(chan int, len(ids))
-	results := make(chan bool, len(ids))
+	results := make(chan fetched, len(ids))
 	for _, id := range ids {
 		jobs <- id
 	}
 	close(jobs)
-	for n := 0; n < min(5, len(ids)); n++ {
+	for n := 0; n < min(fetchWorkers, len(ids)); n++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -298,19 +355,22 @@ func (a app) fetchItems(ctx context.Context, ids []int, fresh bool) int {
 				if ctx.Err() != nil {
 					return
 				}
-				results <- a.fetchItem(ctx, id, fresh)
+				h, c := a.fetchItem(ctx, id, maxAge)
+				results <- fetched{h, c}
 			}
 		}()
 	}
 	wg.Wait()
 	close(results)
-	have := 0
-	for ok := range results {
-		if ok {
+	for r := range results {
+		if r.have {
 			have++
 		}
+		if r.current {
+			current++
+		}
 	}
-	return have
+	return have, current
 }
 
 func (a app) feed(name string) snapshot {
@@ -378,11 +438,25 @@ func (a app) sync(ctx context.Context, name string, page, size, anchor int) erro
 	if next > page {
 		batch = append(batch, nearby...)
 	}
-	a.fetchItems(ctx, batch, true)
+	a.fetchItems(ctx, batch, refetchAlways)
 	if len(visible) > 0 && !a.anyCached(visible) {
 		return errors.New("story details unavailable")
 	}
 	return write(a.path("feeds", name), snapshot{IDs: ids, Updated: time.Now()})
+}
+
+// hydrate fills a page from the cache, refetching items that predate the last sync.
+func (a app) hydrate(ctx context.Context, name string, page, size int) error {
+	s := a.feed(name)
+	ids, _, _ := pageOf(s.IDs, page, size)
+	maxAge := cachedOnly
+	if !s.Updated.IsZero() {
+		maxAge = time.Since(s.Updated) + 2*time.Minute
+	}
+	if have, _ := a.fetchItems(ctx, ids, maxAge); have == 0 && len(ids) > 0 {
+		return errors.New("story details are unavailable")
+	}
+	return nil
 }
 
 func (a app) anyCached(ids []int) bool {
@@ -534,16 +608,20 @@ func (a app) comments(w io.Writer, parent, page, size int) error {
 }
 
 func (a app) fetchComments(ctx context.Context, parentID, page, size int, fresh bool) error {
-	a.fetchItem(ctx, parentID, fresh)
+	maxAge := cachedOnly
+	if fresh {
+		maxAge = refetchAlways
+	}
+	a.fetchItem(ctx, parentID, maxAge)
 	parent, ok := a.getItem(parentID)
 	if !ok {
 		return errors.New("discussion is unavailable")
 	}
 	level, _, _ := pageOf(parent.Kids, page, size)
-	return a.fetchCommentTree(ctx, parentID, level, fresh)
+	return a.fetchCommentTree(ctx, parentID, level, maxAge)
 }
 
-func (a app) fetchCommentTree(ctx context.Context, parentID int, level []int, fresh bool) error {
+func (a app) fetchCommentTree(ctx context.Context, parentID int, level []int, maxAge time.Duration) error {
 	seen := map[int]bool{parentID: true}
 	complete := true
 	for depth := 1; depth <= inlineCommentDepth && len(level) > 0 && ctx.Err() == nil; depth++ {
@@ -554,7 +632,7 @@ func (a app) fetchCommentTree(ctx context.Context, parentID int, level []int, fr
 				seen[id] = true
 			}
 		}
-		if a.fetchItems(ctx, ids, fresh && depth == 1) < len(ids) {
+		if _, current := a.fetchItems(ctx, ids, maxAge); current < len(ids) {
 			complete = false
 		}
 		if depth == inlineCommentDepth {
@@ -573,6 +651,28 @@ func (a app) fetchCommentTree(ctx context.Context, parentID int, level []int, fr
 	return nil
 }
 
+const (
+	parentMaxAge = 5 * time.Minute
+	childMaxAge  = 30 * time.Minute
+	fullMaxAge   = time.Hour
+)
+
+// discussionMark records the last complete load of a discussion. Checked is when it was last
+// looked at, Full is the age of the oldest copy a complete network refetch could have left.
+type discussionMark struct {
+	Checked     time.Time
+	Full        time.Time
+	Descendants int
+	Kids        []int
+}
+
+// unchanged reports whether a story still has the comment count and top-level replies of the
+// last load, and that load was recent enough to trust the cached comments.
+func (m discussionMark) unchanged(parent item) bool {
+	return parent.Title != "" && time.Since(m.Full) < fullMaxAge &&
+		slices.Equal(m.Kids, parent.Kids) && m.Descendants == parent.Descendants
+}
+
 // discussion emits the cache immediately, then the updated tree in a few batches.
 func (a app) discussion(ctx context.Context, w io.Writer, id int, fresh bool) error {
 	publish := func() error {
@@ -584,6 +684,7 @@ func (a app) discussion(ctx context.Context, w io.Writer, id int, fresh bool) er
 	}
 	parent, cached := a.getItem(id)
 	freshness := a.path("discussion", num(id))
+	mark, marked := load[discussionMark](freshness)
 	if cached {
 		if parent.Title != "" {
 			_ = write(a.path("read", num(id)), true)
@@ -591,26 +692,33 @@ func (a app) discussion(ctx context.Context, w io.Writer, id int, fresh bool) er
 		if err := publish(); err != nil {
 			return err
 		}
-		if loaded, ok := load[time.Time](freshness); !fresh && ok &&
-			time.Since(loaded) < 5*time.Minute && !parent.Fetched.After(loaded) {
+		if !fresh && marked && time.Since(mark.Checked) < parentMaxAge && !parent.Fetched.After(mark.Checked) {
 			return nil
 		}
 	}
-	update := fresh || !cached || time.Since(parent.Fetched) > 5*time.Minute
+	update := fresh || !cached || time.Since(parent.Fetched) > parentMaxAge
 	before := parent.Fetched
-	if update && !a.fetchItem(ctx, id, true) {
-		return errors.New("discussion is unavailable")
+	if update {
+		if have, _ := a.fetchItem(ctx, id, refetchAlways); !have {
+			return errors.New("discussion is unavailable")
+		}
 	}
 	parent, ok := a.getItem(id)
 	if !ok {
 		return errors.New("discussion is unavailable")
 	}
 	complete := !update || parent.Fetched.After(before)
+	maxAge, full := childMaxAge, time.Now().Add(-childMaxAge)
+	if fresh {
+		maxAge, full = refetchAlways, time.Now()
+	} else if marked && mark.unchanged(parent) {
+		maxAge, full = cachedOnly, mark.Full
+	}
 	const batchSize = 10
 	last := time.Now()
 	for start := 0; start < len(parent.Kids) && ctx.Err() == nil; start += batchSize {
 		end := min(start+batchSize, len(parent.Kids))
-		if err := a.fetchCommentTree(ctx, id, parent.Kids[start:end], fresh); err != nil {
+		if err := a.fetchCommentTree(ctx, id, parent.Kids[start:end], maxAge); err != nil {
 			complete = false
 		}
 		if end < len(parent.Kids) && (start == 0 || time.Since(last) >= 3*time.Second) {
@@ -621,9 +729,22 @@ func (a app) discussion(ctx context.Context, w io.Writer, id int, fresh bool) er
 		}
 	}
 	if complete && ctx.Err() == nil {
-		_ = write(freshness, time.Now())
+		_ = write(freshness, discussionMark{time.Now(), full, parent.Descendants, parent.Kids})
 	}
 	return publish()
+}
+
+// offline downloads a story, its inline comments and its article for reading without a network.
+func (a app) offline(ctx context.Context, id int) error {
+	a.fetchItem(ctx, id, refetchAlways)
+	story, ok := a.getItem(id)
+	if !ok || story.Deleted || story.Dead {
+		return errors.New("story is unavailable")
+	}
+	if story.URL != "" {
+		_, _ = a.article(ctx, id, false)
+	}
+	return a.fetchCommentTree(ctx, id, story.Kids, childMaxAge)
 }
 
 var noisy = regexp.MustCompile(`(?is)<(?:script|style|noscript|nav|footer|aside|form|svg|template|iframe)\b[^>]*>.*?</(?:script|style|noscript|nav|footer|aside|form|svg|template|iframe)\s*>`)
@@ -698,14 +819,53 @@ func (a app) about(ctx context.Context, cachedOnly bool) (string, error) {
 	return text, nil
 }
 
+const publisherAgent = "Mozilla/5.0 (compatible; HNink/%s; +https://github.com/AlirezaXdehghan/HNink)"
+
 func readablePage(ctx context.Context, address string) (string, error) {
+	return fetchPage(ctx, newArticleClient(), address)
+}
+
+var metaCharset = regexp.MustCompile(`(?i)<meta\b[^>]*?charset\s*=\s*["']?\s*([\w.:-]+)`)
+
+// windows1252 maps bytes 0x80-0x9F; bytes it leaves undefined become control characters that plain drops.
+const windows1252 = "\u20ac\u0081\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u008d\u017d\u008f" +
+	"\u0090\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u009d\u017e\u0178"
+
+// pageText decodes a page using the charset in its headers or early markup. Only the
+// Latin-1 family is supported without dependencies; anything else falls back to UTF-8.
+func pageText(body []byte, contentType string) string {
+	charset := ""
+	if _, params, err := mime.ParseMediaType(contentType); err == nil {
+		charset = params["charset"]
+	}
+	if charset == "" {
+		if match := metaCharset.FindSubmatch(body[:min(len(body), 2048)]); match != nil {
+			charset = string(match[1])
+		}
+	}
+	switch strings.ToLower(charset) {
+	case "iso-8859-1", "iso8859-1", "iso_8859-1", "latin1", "l1", "windows-1252", "cp1252", "us-ascii", "ascii":
+		high := []rune(windows1252)
+		text := make([]rune, len(body))
+		for n, b := range body {
+			text[n] = rune(b)
+			if b >= 0x80 && b <= 0x9f {
+				text[n] = high[b-0x80]
+			}
+		}
+		return string(text)
+	}
+	return strings.ToValidUTF8(string(body), "\uFFFD")
+}
+
+func fetchPage(ctx context.Context, client *http.Client, address string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Accept", "text/html, text/plain;q=0.9")
-	req.Header.Set("User-Agent", "HNink/"+version)
-	res, err := newArticleClient().Do(req)
+	req.Header.Set("User-Agent", fmt.Sprintf(publisherAgent, version))
+	res, err := client.Do(req)
 	if err != nil {
 		return "", errors.New("publisher could not be reached")
 	}
@@ -718,13 +878,13 @@ func readablePage(ctx context.Context, address string) (string, error) {
 	if err != nil || len(body) > maxPage {
 		return "", errors.New("publisher page is too large or incomplete")
 	}
-	mime := strings.ToLower(res.Header.Get("Content-Type"))
+	kind := strings.ToLower(res.Header.Get("Content-Type"))
 	text := ""
 	switch {
-	case strings.Contains(mime, "text/plain"):
-		text = shorten(strings.ReplaceAll(strings.ToValidUTF8(string(body), "�"), "\x00", ""), 80000)
-	case mime == "" || strings.Contains(mime, "html"):
-		text = articleText(strings.ToValidUTF8(string(body), "�"))
+	case strings.Contains(kind, "text/plain"):
+		text = shorten(keepPrintable(pageText(body, res.Header.Get("Content-Type"))), 80000)
+	case kind == "" || strings.Contains(kind, "html"):
+		text = articleText(pageText(body, res.Header.Get("Content-Type")))
 	}
 	if strings.TrimSpace(text) == "" {
 		return "", errors.New("no readable article text found")
@@ -764,20 +924,18 @@ func run(ctx context.Context, a app, w io.Writer, args []string) error {
 			return a.sync(ctx, arg, page, size, anchor)
 		}
 		if at(0) == "hydrate" {
-			ids, _, _ := pageOf(a.feed(arg).IDs, page, size)
-			if a.fetchItems(ctx, ids, false) == 0 && len(ids) > 0 {
-				return errors.New("story details are unavailable")
-			}
-			return nil
+			return a.hydrate(ctx, arg, page, size)
 		}
 		a.view(w, arg, page, size, anchor)
+	case "prune":
+		return a.prune(ctx)
 	case "about", "cached-about":
 		text, err := a.about(ctx, at(0) == "cached-about")
 		if err != nil {
 			return err
 		}
 		record(w, "article", text)
-	case "detail", "read", "bookmark", "comments", "fetch-comments", "discussion", "article", "cached-article", "publisher-link", "open-publisher":
+	case "detail", "read", "bookmark", "offline", "comments", "fetch-comments", "discussion", "article", "cached-article", "publisher-link", "open-publisher":
 		if id == 0 {
 			return errors.New("invalid story or comment")
 		}
@@ -794,6 +952,8 @@ func run(ctx context.Context, a app, w io.Writer, args []string) error {
 			return err
 		case "detail":
 			return a.detail(w, id)
+		case "offline":
+			return a.offline(ctx, id)
 		case "read":
 			return write(a.path("read", num(id)), true)
 		case "bookmark":
@@ -835,12 +995,17 @@ func main() {
 		os.Exit(2)
 	}
 	timeout := 16 * time.Second
-	if os.Args[2] == "discussion" {
+	switch os.Args[2] {
+	case "discussion":
 		timeout = 35 * time.Second
+	case "offline":
+		timeout = 60 * time.Second
+	case "prune":
+		timeout = 2 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	a := app{dir: os.Args[1], api: apiBase, client: &http.Client{Timeout: 6 * time.Second}}
+	a := app{dir: os.Args[1], api: apiBase, client: newAPIClient()}
 	if runAccount(ctx, newHNAccount(), os.Stdout, os.Stdin, os.Args[2:]) {
 		return
 	}

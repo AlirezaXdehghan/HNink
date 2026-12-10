@@ -8,7 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -154,5 +158,319 @@ func TestDiscussionStreamsEveryRootAndPreservesLinkTarget(t *testing.T) {
 	got := commentLinks(`<a href="https://example.org/story?x=1&amp;y=2">example.org/...</a> <a href='javascript:alert(1)'>bad</a> <a href="item?id=42">HN</a>`)
 	if len(got) != 2 || got[0] != "https://example.org/story?x=1&y=2" || got[1] != "https://news.ycombinator.com/item?id=42" {
 		t.Fatalf("incorrect comment link destinations: %v", got)
+	}
+}
+
+type countingTransport struct {
+	fixtureTransport
+	hits map[string]int
+	mu   sync.Mutex
+}
+
+func (c *countingTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	c.mu.Lock()
+	c.hits[request.URL.Path]++
+	c.mu.Unlock()
+	return c.fixtureTransport.RoundTrip(request)
+}
+
+func TestDiscussionRefreshesCachedComments(t *testing.T) {
+	old := time.Now().Add(-time.Hour)
+	fixtures := fixtureTransport{
+		"/v0/item/1.json": `{"id":1,"title":"Story","descendants":3,"kids":[2]}`,
+		"/v0/item/2.json": `{"id":2,"by":"a","text":"top","kids":[3]}`,
+		"/v0/item/3.json": `{"id":3,"by":"b","text":"reply","kids":[4]}`,
+		"/v0/item/4.json": `{"id":4,"by":"c","text":"new deep reply"}`,
+	}
+	counts := &countingTransport{fixtures, map[string]int{}, sync.Mutex{}}
+	a := app{dir: t.TempDir(), api: apiBase, client: &http.Client{Transport: counts}}
+	for id, kids := range map[int][]int{1: {2}, 2: {3}, 3: nil} {
+		write(a.path("items", num(id)), item{ID: id, Title: map[bool]string{true: "Story"}[id == 1], Text: "old", Kids: kids, Fetched: old})
+	}
+	ctx := context.Background()
+	var out bytes.Buffer
+	if err := a.discussion(ctx, &out, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := a.getItem(3); got.Text != "reply" || len(got.Kids) != 1 {
+		t.Fatalf("depth-two comment was not refetched: %+v", got)
+	}
+	if _, ok := a.getItem(4); !ok {
+		t.Fatal("new reply at depth three was not fetched")
+	}
+	mark, ok := load[discussionMark](a.path("discussion", "1"))
+	if !ok || mark.Descendants != 3 || len(mark.Kids) != 1 {
+		t.Fatalf("bad marker %+v", mark)
+	}
+	// Unchanged story with an old marker: children come from the cache.
+	mark.Checked = old
+	write(a.path("discussion", "1"), mark)
+	counts.hits = map[string]int{}
+	write(a.path("items", "1"), func() item { i, _ := a.getItem(1); i.Fetched = old; return i }())
+	if err := a.discussion(ctx, io.Discard, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	if counts.hits["/v0/item/1.json"] != 1 || counts.hits["/v0/item/2.json"] != 0 || counts.hits["/v0/item/3.json"] != 0 {
+		t.Fatalf("unchanged story refetched its comments: %v", counts.hits)
+	}
+	// A changed comment count refetches again.
+	write(a.path("discussion", "1"), discussionMark{Checked: old, Full: time.Now(), Descendants: 2, Kids: []int{2}})
+	write(a.path("items", "2"), item{ID: 2, Text: "old", Kids: []int{3}, Fetched: old})
+	counts.hits = map[string]int{}
+	if err := a.discussion(ctx, io.Discard, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	if counts.hits["/v0/item/2.json"] != 1 {
+		t.Fatalf("changed story did not refetch comments: %v", counts.hits)
+	}
+	// An unreadable legacy marker just means not fresh.
+	os.WriteFile(a.path("discussion", "1"), []byte(`"2020-01-01T00:00:00Z"`), 0644)
+	if err := a.discussion(ctx, io.Discard, 1, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHydrateRefetchesItemsOlderThanSync(t *testing.T) {
+	fixtures := fixtureTransport{
+		"/v0/item/1.json": `{"id":1,"title":"One","score":99}`,
+		"/v0/item/2.json": `{"id":2,"title":"Two","score":99}`,
+	}
+	a := app{dir: t.TempDir(), api: apiBase, client: &http.Client{Transport: fixtures}}
+	now := time.Now()
+	write(a.path("feeds", "top"), snapshot{IDs: []int{1, 2}, Updated: now})
+	write(a.path("items", "1"), item{ID: 1, Title: "One", Score: 1, Fetched: now.Add(-10 * time.Minute)})
+	write(a.path("items", "2"), item{ID: 2, Title: "Two", Score: 1, Fetched: now.Add(-30 * time.Second)})
+	if err := a.hydrate(context.Background(), "top", 1, 6); err != nil {
+		t.Fatal(err)
+	}
+	if i, _ := a.getItem(1); i.Score != 99 {
+		t.Fatal("item older than the sync was not refreshed")
+	}
+	if i, _ := a.getItem(2); i.Score != 1 {
+		t.Fatal("item fetched with the sync was refetched")
+	}
+	write(a.path("saved", "1"), time.Now())
+	write(a.path("items", "1"), item{ID: 1, Title: "One", Score: 1})
+	if err := a.hydrate(context.Background(), "saved", 1, 6); err != nil {
+		t.Fatal(err)
+	}
+	if i, _ := a.getItem(1); i.Score != 1 {
+		t.Fatal("saved feed should keep cached items")
+	}
+}
+
+func TestPlainKeepsCodeIndentation(t *testing.T) {
+	got := plain("Intro   text<p><pre><code>def f():\n    if x:\n\treturn 1\n\n    &lt;script&gt;\n</code></pre><p>After  text")
+	want := "Intro text\n\ndef f():\n    if x:\n\treturn 1\n\n    <script>\n\nAfter text"
+	if got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+	if plain("a  \t b<p>c\x01d &lt;b&gt;") != "a b\n\ncd <b>" {
+		t.Fatal("prose handling changed")
+	}
+}
+
+func TestOfflineAndPrune(t *testing.T) {
+	fixtures := fixtureTransport{
+		"/v0/item/1.json": `{"id":1,"title":"Story","kids":[2]}`,
+		"/v0/item/2.json": `{"id":2,"text":"hi","kids":[3]}`,
+		"/v0/item/3.json": `{"id":3,"text":"deep"}`,
+	}
+	a := app{dir: t.TempDir(), api: apiBase, client: &http.Client{Transport: fixtures}}
+	ctx := context.Background()
+	if err := run(ctx, a, io.Discard, []string{"offline", "1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a.getItem(3); !ok {
+		t.Fatal("offline did not fetch the comment tree")
+	}
+	if err := run(ctx, a, io.Discard, []string{"offline", "99"}); err == nil {
+		t.Fatal("missing story should fail")
+	}
+
+	old := time.Now().Add(-45 * 24 * time.Hour)
+	touch := func(group, name string, at time.Time) string {
+		path := filepath.Join(a.dir, group, name)
+		os.MkdirAll(filepath.Dir(path), 0755)
+		os.WriteFile(path, []byte("{}"), 0644)
+		os.Chtimes(path, at, at)
+		return path
+	}
+	write(a.path("saved", "1"), time.Now())
+	write(a.path("feeds", "top"), snapshot{IDs: []int{7}})
+	for _, group := range []string{"items", "articles", "discussion"} {
+		for _, id := range []string{"1", "2", "3", "7", "8"} {
+			if path := filepath.Join(a.dir, group, id+".json"); group == "items" && id < "4" {
+				os.Chtimes(path, old, old)
+			} else {
+				touch(group, id+".json", old)
+			}
+		}
+	}
+	touch("articles", "about.json", old)
+	touch("read", "8.json", old)
+	touch("read", "1.json", old)
+	touch("read", "7.json", old)
+	touch("read", "9.json", time.Now())
+	touch("items", ".hnink-old", time.Now().Add(-2*24*time.Hour))
+	touch("items", ".hnink-new", time.Now())
+	touch(".", "settings.json", old)
+	touch("saved", "5.json", old)
+	if err := run(ctx, a, io.Discard, []string{"prune"}); err != nil {
+		t.Fatal(err)
+	}
+	exists := func(group, name string) bool {
+		_, err := os.Stat(filepath.Join(a.dir, group, name))
+		return err == nil
+	}
+	for _, name := range []string{"1.json", "2.json", "3.json", "7.json"} {
+		if !exists("items", name) {
+			t.Fatalf("items/%s should be kept", name)
+		}
+	}
+	if exists("items", "8.json") || exists("articles", "about.json") || exists("read", "8.json") ||
+		exists("items", ".hnink-old") || exists("articles", "2.json") || exists("discussion", "7.json") {
+		t.Fatal("stale files were kept")
+	}
+	if !exists("articles", "1.json") || !exists("discussion", "1.json") || !exists("read", "9.json") || !exists("read", "1.json") || !exists("read", "7.json") ||
+		!exists("items", ".hnink-new") || !exists(".", "settings.json") || !exists("saved", "5.json") {
+		t.Fatal("protected or recent files were deleted")
+	}
+	// A second run within 24h is skipped.
+	touch("items", "8.json", old)
+	run(ctx, a, io.Discard, []string{"prune"})
+	if !exists("items", "8.json") {
+		t.Fatal("prune ran twice within a day")
+	}
+}
+
+func TestPageTextCharsetAndPublisherAgent(t *testing.T) {
+	if got := pageText([]byte("caf\xe9 \x93q\x94"), "text/html; charset=ISO-8859-1"); got != "café “q”" {
+		t.Fatalf("latin1: %q", got)
+	}
+	if got := pageText([]byte(`<head><meta http-equiv="Content-Type" content="text/html; charset=windows-1252">x`+"\x80"), ""); !strings.HasSuffix(got, "x€") {
+		t.Fatalf("http-equiv: %q", got)
+	}
+	if got := pageText([]byte(`<meta charset="iso-8859-1">na`+"\xefve"), ""); !strings.HasSuffix(got, "naïve") {
+		t.Fatalf("meta charset: %q", got)
+	}
+	if got := pageText([]byte("ok\xffz"), "text/html; charset=shift_jis"); got != "ok\uFFFDz" {
+		t.Fatalf("fallback: %q", got)
+	}
+	var agent string
+	body := "<html><body><article>" + strings.Repeat("Caf\xe9 au lait. ", 20) + "</article></body></html>"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		agent = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "text/html; charset=iso-8859-1")
+		io.WriteString(w, body)
+	}))
+	defer server.Close()
+	text, err := fetchPage(context.Background(), server.Client(), server.URL)
+	if err != nil || !strings.Contains(text, "Café au lait.") {
+		t.Fatalf("%q / %v", text, err)
+	}
+	if agent != "Mozilla/5.0 (compatible; HNink/"+version+"; +https://github.com/AlirezaXdehghan/HNink)" {
+		t.Fatalf("user agent %q", agent)
+	}
+}
+
+func TestFailedRefetchDoesNotMarkDiscussionLoaded(t *testing.T) {
+	old := time.Now().Add(-time.Hour)
+	fixtures := fixtureTransport{"/v0/item/1.json": `{"id":1,"title":"Story","descendants":5,"kids":[2]}`}
+	a := app{dir: t.TempDir(), api: apiBase, client: &http.Client{Transport: fixtures}}
+	write(a.path("items", "1"), item{ID: 1, Title: "Story", Descendants: 1, Kids: []int{2}, Fetched: old})
+	write(a.path("items", "2"), item{ID: 2, Text: "cached reply", Fetched: old})
+	var out bytes.Buffer
+	if err := a.discussion(context.Background(), &out, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), base64.StdEncoding.EncodeToString([]byte("cached reply"))) {
+		t.Fatal("cached comment was not shown")
+	}
+	if _, ok := load[discussionMark](a.path("discussion", "1")); ok {
+		t.Fatal("marker written although a comment could not be refreshed")
+	}
+}
+
+func TestUnchangedShortcutExpires(t *testing.T) {
+	old := time.Now().Add(-time.Hour)
+	fixtures := fixtureTransport{
+		"/v0/item/1.json": `{"id":1,"title":"Story","descendants":1,"kids":[2]}`,
+		"/v0/item/2.json": `{"id":2,"text":"edited"}`,
+	}
+	counts := &countingTransport{fixtures, map[string]int{}, sync.Mutex{}}
+	a := app{dir: t.TempDir(), api: apiBase, client: &http.Client{Transport: counts}}
+	setup := func(full time.Time) {
+		write(a.path("items", "1"), item{ID: 1, Title: "Story", Descendants: 1, Kids: []int{2}, Fetched: old})
+		write(a.path("items", "2"), item{ID: 2, Text: "original", Fetched: old})
+		write(a.path("discussion", "1"), discussionMark{Checked: old, Full: full, Descendants: 1, Kids: []int{2}})
+		counts.hits = map[string]int{}
+	}
+	fullAt := time.Now().Add(-10 * time.Minute)
+	setup(fullAt)
+	if err := a.discussion(context.Background(), io.Discard, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	if counts.hits["/v0/item/2.json"] != 0 {
+		t.Fatal("recent full load should allow the shortcut")
+	}
+	if mark, _ := load[discussionMark](a.path("discussion", "1")); !mark.Full.Equal(fullAt) || time.Since(mark.Checked) > time.Minute {
+		t.Fatalf("shortcut renewed the full-refetch time: %+v", mark)
+	}
+	setup(time.Now().Add(-2 * time.Hour))
+	if err := a.discussion(context.Background(), io.Discard, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	if i, _ := a.getItem(2); i.Text != "edited" {
+		t.Fatal("old full load should refetch comments even when counts match")
+	}
+}
+
+func TestPruneAbortsWhenKeepPhaseIsUncertain(t *testing.T) {
+	a := app{dir: t.TempDir()}
+	old := time.Now().Add(-45 * 24 * time.Hour)
+	write(a.path("saved", "1"), time.Now())
+	os.MkdirAll(filepath.Join(a.dir, "items"), 0755)
+	broken := a.path("items", "1")
+	os.WriteFile(broken, []byte("{not json"), 0644)
+	victim := a.path("items", "2")
+	os.WriteFile(victim, []byte("{}"), 0644)
+	os.Chtimes(victim, old, old)
+	if err := a.prune(context.Background()); err == nil {
+		t.Fatal("undecodable saved story should abort the prune")
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatal("prune deleted files despite aborting")
+	}
+	// A saved story that was never cached is normal.
+	os.Remove(broken)
+	os.Remove(filepath.Join(a.dir, "prune-last"))
+	if err := a.prune(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(victim); err == nil {
+		t.Fatal("prune did nothing")
+	}
+	// An undecodable feed snapshot aborts too.
+	os.MkdirAll(filepath.Join(a.dir, "feeds"), 0755)
+	os.WriteFile(a.path("feeds", "top"), []byte("garbage"), 0644)
+	os.Remove(filepath.Join(a.dir, "prune-last"))
+	if err := a.prune(context.Background()); err == nil {
+		t.Fatal("undecodable snapshot should abort the prune")
+	}
+}
+
+func TestCodeLineBreaksAndPlainTextPages(t *testing.T) {
+	if got := plain("<pre><code>a<br>  b<br/>c</code></pre>"); got != "a\n  b\nc" {
+		t.Fatalf("got %q", got)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=windows-1252")
+		io.WriteString(w, "caf\xe9\x81 line\n\tindented")
+	}))
+	defer server.Close()
+	text, err := fetchPage(context.Background(), server.Client(), server.URL)
+	if err != nil || text != "café line\n\tindented" {
+		t.Fatalf("%q / %v", text, err)
 	}
 }

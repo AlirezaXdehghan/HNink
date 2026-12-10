@@ -46,6 +46,9 @@ version=$("$app/hnink-data" --version 2>&1) ||
     fail "the data service can't run on this firmware (kernel $(uname -r))."
 echo "$version, kernel $(uname -r), UI $(basename "$ui")"
 
+# Housekeeping runs beside the UI; it logs to the same file and is never waited for.
+"$app/hnink-data" "$cache" prune </dev/null &
+
 exit_status=0
 "$ui" "$app/hnink-data" "$cache" || exit_status=$?
 if [ "$exit_status" -eq 10 ]; then
