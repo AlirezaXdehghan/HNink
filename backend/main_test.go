@@ -374,6 +374,45 @@ func TestPageTextCharsetAndPublisherAgent(t *testing.T) {
 	}
 }
 
+func TestLinkCachesReadableText(t *testing.T) {
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, "<html><body><article>"+strings.Repeat("Linked words. ", 20)+"</article></body></html>")
+	}))
+	defer server.Close()
+	fetch := func(ctx context.Context, address string) (string, error) {
+		return fetchPage(ctx, server.Client(), address)
+	}
+	a := app{dir: t.TempDir()}
+	ctx := context.Background()
+	if _, err := a.link(ctx, server.URL, true, fetch); err == nil || hits != 0 {
+		t.Fatalf("cached-only must fail without network: %v, hits %d", err, hits)
+	}
+	if _, err := a.link(ctx, "ftp://example.com/x", false, fetch); err == nil {
+		t.Fatal("invalid address accepted")
+	}
+	text, err := a.link(ctx, server.URL, false, fetch)
+	if err != nil || !strings.Contains(text, "Linked words.") || hits != 1 {
+		t.Fatalf("%q / %v / hits %d", text, err, hits)
+	}
+	again, err := a.link(ctx, server.URL, true, fetch)
+	if err != nil || again != text || hits != 1 {
+		t.Fatalf("cache: %q / %v / hits %d", again, err, hits)
+	}
+	files, _ := filepath.Glob(filepath.Join(a.dir, "articles", "link-????????????????.json"))
+	if len(files) != 1 {
+		t.Fatalf("cache files %v", files)
+	}
+	old := time.Now().Add(-31 * 24 * time.Hour)
+	os.Chtimes(files[0], old, old)
+	a.pruneGroup(ctx, "articles", map[int]bool{})
+	if _, err := os.Stat(files[0]); err == nil {
+		t.Fatal("old link cache was not pruned")
+	}
+}
+
 func TestFailedRefetchDoesNotMarkDiscussionLoaded(t *testing.T) {
 	old := time.Now().Add(-time.Hour)
 	fixtures := fixtureTransport{"/v0/item/1.json": `{"id":1,"title":"Story","descendants":5,"kids":[2]}`}

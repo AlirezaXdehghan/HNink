@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -819,6 +821,31 @@ func (a app) about(ctx context.Context, cachedOnly bool) (string, error) {
 	return text, nil
 }
 
+// link returns the readable text of an arbitrary web address (a link from a comment),
+// cached under articles/ by a hash of the address. fetch is readablePage in production.
+func (a app) link(ctx context.Context, address string, cachedOnly bool, fetch func(context.Context, string) (string, error)) (string, error) {
+	u, err := webURL(address)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(u.String()))
+	path := a.path("articles", "link-"+hex.EncodeToString(sum[:8]))
+	if text, ok := load[string](path); ok && text != "" {
+		return text, nil
+	}
+	if cachedOnly {
+		return "", errors.New("link has not been downloaded")
+	}
+	text, err := fetch(ctx, u.String())
+	if err != nil {
+		return "", err
+	}
+	if err := write(path, text); err != nil {
+		return "", err
+	}
+	return text, nil
+}
+
 const publisherAgent = "Mozilla/5.0 (compatible; HNink/%s; +https://github.com/AlirezaXdehghan/HNink)"
 
 func readablePage(ctx context.Context, address string) (string, error) {
@@ -931,6 +958,12 @@ func run(ctx context.Context, a app, w io.Writer, args []string) error {
 		return a.prune(ctx)
 	case "about", "cached-about":
 		text, err := a.about(ctx, at(0) == "cached-about")
+		if err != nil {
+			return err
+		}
+		record(w, "article", text)
+	case "link", "cached-link":
+		text, err := a.link(ctx, arg, at(0) == "cached-link", readablePage)
 		if err != nil {
 			return err
 		}

@@ -21,7 +21,7 @@ typedef struct {
     int size[3];
 } Typography;
 enum { RETURN_TO_KINDLE_HOME = 10 };
-typedef enum { SYNC, HYDRATE, LOAD_ARTICLE, LOAD_ABOUT } Operation;
+typedef enum { SYNC, HYDRATE, LOAD_ARTICLE, LOAD_ABOUT, LOAD_LINK } Operation;
 
 typedef struct {
     Operation operation;
@@ -86,7 +86,8 @@ typedef struct {
     guint feed_layout_idle;
     gboolean ready;
     char *last_output, *notice, *article_url, *discussion_text, *discussion_title, *updated;
-    gboolean active, queued, reading_active;
+    gboolean active, queued, reading_active, no_resume, refresh_due;
+    char *link_url;
     int reading_revision;
     Task pending;
 } App;
@@ -170,6 +171,35 @@ static int read_setting(App *app, const char *name, int fallback) {
     return value;
 }
 
+static void put_position(GString *text, char *piece) {
+    g_string_append_len(text, text->len ? " " : "", -1);
+    g_string_append_len(text, piece, -1);
+    g_free(piece);
+}
+
+static void save_position(App *app) {
+    if (app->no_resume) return;
+    gboolean open = app->screen == COMMENTS || (app->screen == ARTICLE && !app->reading_about);
+    GString *text = g_string_new(0);
+    put_position(text, g_strdup_printf("1 %d %d %d %d", app->feed, app->page, app->first_id, open));
+    if (open) {
+        put_position(text, g_strdup_printf("%d %d", app->story, app->depth));
+        for (int i = 0; i <= app->depth; ++i)
+            put_position(text, g_strdup_printf("%d %d %d", app->comment_id[i], app->comment_anchor[i],
+                (int)app->comment_offset[i]));
+    }
+    char *path = g_build_filename(app->cache, "position", (void *)0);
+    g_file_set_contents(path, text->str, -1, 0);
+    g_free(path);
+    g_string_free(text, TRUE);
+}
+
+static void forget_position(App *app) {
+    char *path = g_build_filename(app->cache, "position", (void *)0);
+    g_file_set_contents(path, "", -1, 0);
+    g_free(path);
+}
+
 static char *local_command(App *app, const char *command, const char *arg, int page, int size, int anchor) {
     char *page_arg = g_strdup_printf("%d", page);
     char *size_arg = g_strdup_printf("%d", size);
@@ -201,10 +231,15 @@ static void select_screen(App *app, Screen screen) {
     clear_comment_window(app);
     app->screen = screen;
     app->revision++;
+    save_position(app);
     reset_output(app);
     drop_discussion_update(app);
     say(app, "");
     render(app, anchor);
+    if (screen == FEED && app->refresh_due) {
+        app->refresh_due = FALSE;
+        refresh_feed(app, FALSE);
+    }
 }
 
 static GtkWidget *label(const char *text, const char *format) {
@@ -673,6 +708,7 @@ static void toggle_comment(GtkWidget *widget, App *app) {
 
 /* The reader shows either the story's article or, from Settings, the project page. */
 static char *cached_reading(App *app) {
+    if (app->link_url) return local_command(app, "cached-link", app->link_url, 0, 0, 0);
     if (app->reading_about) return local_command(app, "cached-about", "0", 0, 0, 0);
     char *id = g_strdup_printf("%d", app->story);
     char *output = local_command(app, "cached-article", id, 0, 0, 0);
@@ -681,7 +717,7 @@ static char *cached_reading(App *app) {
 }
 
 static const char *reading_link(App *app) {
-    return app->reading_about ? PROJECT_URL : app->article_url;
+    return app->link_url ? app->link_url : app->reading_about ? PROJECT_URL : app->article_url;
 }
 
 static void open_reader(App *app) {
@@ -689,21 +725,28 @@ static void open_reader(App *app) {
     char *offline = cached_reading(app);
     if (offline) g_free(offline);
     else {
-        say(app, app->reading_about ? "Downloading the project page…" : "Downloading the publisher page…");
-        request(app, (Task){app->reading_about ? LOAD_ABOUT : LOAD_ARTICLE, app->revision, 0, app->story, 0, 0, 0, FALSE});
+        say(app, app->link_url ? "Downloading the page…" : app->reading_about ? "Downloading the project page…" : "Downloading the publisher page…");
+        request(app, (Task){app->link_url ? LOAD_LINK : app->reading_about ? LOAD_ABOUT : LOAD_ARTICLE, app->revision, 0, app->story, 0, 0, 0, FALSE});
     }
+}
+
+static void set_link(App *app, const char *url) {
+    g_free(app->link_url);
+    app->link_url = g_strdup(url);
 }
 
 static void load_article(GtkWidget *widget, App *app) {
     (void)widget;
     remember_comment_position(app);
     app->reading_about = FALSE;
+    set_link(app, 0);
     open_reader(app);
 }
 
 static void load_about(GtkWidget *widget, App *app) {
     (void)widget;
     app->reading_about = TRUE;
+    set_link(app, 0);
     open_reader(app);
 }
 
@@ -769,6 +812,8 @@ static void browser_finished(GPid pid, gint status, gpointer data) {
 
 static void launch_browser(App *app, const char *url) {
     if (app->browser_url || !url || !*url) return;
+    if (app->screen == COMMENTS) remember_comment_position(app);
+    save_position(app);
     app->browser_url = g_strdup(url);
     char *argv[] = {(char *)app->backend, (char *)app->cache, "open-url", app->browser_url, 0};
     GPid pid = 0;
@@ -789,7 +834,12 @@ static void open_publisher(GtkWidget *widget, App *app) {
 }
 
 static void comment_link_clicked(GtkWidget *widget, App *app) {
-    launch_browser(app, g_object_get_data(G_OBJECT(widget), "hn-url"));
+    const char *url = g_object_get_data(G_OBJECT(widget), "hn-url");
+    if (!url || !*url) return;
+    remember_comment_position(app);
+    app->reading_about = FALSE;
+    set_link(app, url);
+    open_reader(app);
 }
 
 static void render_article(App *app) {
@@ -1036,7 +1086,7 @@ static void reader_finished(GPid pid, gint status, gpointer data) {
     if (app->reading_revision == task.revision) app->reading_active = FALSE;
     if (task.revision != app->revision) return;
     if (status != 0) {
-        say(app, task.operation == LOAD_ARTICLE ? "Couldn’t extract the article text." : "Couldn’t load the project page.");
+        say(app, task.operation == LOAD_ABOUT ? "Couldn’t load the project page." : "Couldn’t extract the article text.");
         return;
     }
     say(app, "");
@@ -1045,13 +1095,14 @@ static void reader_finished(GPid pid, gint status, gpointer data) {
 
 static void request_reader(App *app, Task task) {
     if (app->reading_active && app->reading_revision == task.revision) return;
-    const char *operations[] = {"sync", "hydrate", "article", "about"};
+    if (task.operation == LOAD_LINK && !app->link_url) return;
+    const char *operations[] = {"sync", "hydrate", "article", "about", "link"};
     char *id = g_strdup_printf("%d", task.id);
     char *page = g_strdup_printf("%d", task.page);
     char *size = g_strdup_printf("%d", task.size);
     char *anchor = g_strdup_printf("%d", task.anchor);
     char *argv[] = {(char *)app->backend, (char *)app->cache, (char *)operations[task.operation],
-                    id, page, size, anchor, 0};
+                    task.operation == LOAD_LINK ? app->link_url : id, page, size, anchor, 0};
     GPid pid;
     gboolean started = g_spawn_async(0, argv, 0, G_SPAWN_DO_NOT_REAP_CHILD |
         G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, 0, 0, &pid, 0);
@@ -1125,6 +1176,32 @@ static void refresh_clicked(GtkWidget *widget, App *app) {
 
 }
 
+static gboolean load_story(App *app, int id) {
+    char *story_id = g_strdup_printf("%d", id);
+    char *detail = local_command(app, "detail", story_id, 0, 0, 0);
+    char **parts = detail ? g_strsplit(detail, "\t", 8) : 0;
+    if (!parts || g_strv_length(parts) != 8) {
+        if (parts) g_strfreev(parts);
+        g_free(detail);
+        g_free(story_id);
+        return FALSE;
+    }
+    g_free(app->discussion_text);
+    g_free(app->discussion_title);
+    app->discussion_title = decode(parts[2]);
+    g_free(app->article_url);
+    app->discussion_text = decode(parts[4]);
+    app->article_url = decode(parts[5]);
+    char *saved = decode(g_strchomp(parts[7]));
+    app->discussion_saved = g_str_equal(saved, "true");
+    g_free(saved);
+    g_strfreev(parts);
+    g_free(detail);
+    g_free(story_id);
+    app->story = id;
+    return TRUE;
+}
+
 static void open_replies(GtkWidget *widget, App *app) {
     int id = value_of(widget);
     if (app->screen == COMMENTS) {
@@ -1132,29 +1209,10 @@ static void open_replies(GtkWidget *widget, App *app) {
         remember_comment_position(app);
         ++app->depth;
     } else {
-        char *story_id = g_strdup_printf("%d", id);
-        char *detail = local_command(app, "detail", story_id, 0, 0, 0);
-        char **parts = detail ? g_strsplit(detail, "\t", 8) : 0;
-        if (!parts || g_strv_length(parts) != 8) {
+        if (!load_story(app, id)) {
             say(app, "Story unavailable. Refresh this page to try again.");
-            if (parts) g_strfreev(parts);
-            g_free(detail);
-            g_free(story_id);
             return;
         }
-        g_free(app->discussion_text);
-        g_free(app->discussion_title);
-        app->discussion_title = decode(parts[2]);
-        g_free(app->article_url);
-        app->discussion_text = decode(parts[4]);
-        app->article_url = decode(parts[5]);
-        char *saved = decode(g_strchomp(parts[7]));
-        app->discussion_saved = g_str_equal(saved, "true");
-        g_free(saved);
-        g_strfreev(parts);
-        g_free(detail);
-        g_free(story_id);
-        app->story = id;
         app->depth = 0;
     }
     app->comment_id[app->depth] = id;
@@ -1171,6 +1229,7 @@ static void navigate(App *app, int delta) {
         app->revision++;
         say(app, "");
         render(app, 0);
+        save_position(app);
         hydrate_feed_page(app);
         return;
     }
@@ -1186,6 +1245,10 @@ static void navigate(App *app, int delta) {
     if (target > last) target = last;
     if (target < 0) target = 0;
     gtk_adjustment_set_value(scroll, target);
+    if (app->screen == COMMENTS) {
+        remember_comment_position(app);
+        save_position(app);
+    }
 }
 
 static void turn_page(GtkWidget *widget, App *app) {
@@ -1200,6 +1263,8 @@ static void go_back(GtkWidget *widget, App *app) {
     (void)widget;
     if (app->screen == FEED) {
         app->exit_status = RETURN_TO_KINDLE_HOME;
+        app->no_resume = TRUE;
+        forget_position(app);
         gtk_widget_destroy(app->window);
     } else if (app->screen == COMMENTS && app->depth > 0) {
         app->depth--;
@@ -1225,11 +1290,73 @@ static void show_options(GtkWidget *widget, App *app) {
     else select_screen(app, FEED);
 }
 
+static void quit_app(GtkWidget *widget, App *app) {
+    (void)widget;
+    if (app->screen == COMMENTS) remember_comment_position(app);
+    save_position(app);
+    gtk_main_quit();
+}
+
+static gboolean position_value(const char *token, long long low, long long high, int *value) {
+    char *end;
+    long long parsed = g_ascii_strtoll(token, &end, 10);
+    *value = (int)parsed;
+    return end != token && !*end && parsed >= low && parsed <= high;
+}
+
+/* Returns TRUE when a discussion was restored and its screen is already showing. */
+static gboolean restore_position(App *app) {
+    char *path = g_build_filename(app->cache, "position", (void *)0);
+    char *text = 0;
+    gboolean loaded = g_file_get_contents(path, &text, 0, 0);
+    g_free(path);
+    if (!loaded) return FALSE;
+    char **t = g_strsplit(text, " ", -1);
+    g_free(text);
+    guint count = g_strv_length(t);
+    int version = 0, feed = 0, page = 0, first = 0, open = 0, story = 0, depth = 0;
+    int ids[32] = {0}, anchors[32] = {0}, offsets[32] = {0};
+    const long long max = 2147483647;
+    gboolean ok = count >= 5 && count <= 103 &&
+        position_value(t[0], 1, 1, &version) && position_value(t[1], 0, 6, &feed) &&
+        position_value(t[2], 1, 100000, &page) && position_value(t[3], 0, max, &first) &&
+        position_value(t[4], 0, 1, &open);
+    if (ok && open) {
+        ok = count >= 8 && position_value(t[5], 1, max, &story) && position_value(t[6], 0, 31, &depth) &&
+            count == 7 + 3 * (guint)(depth + 1);
+        for (int i = 0; ok && i <= depth; ++i)
+            ok = position_value(t[7 + 3 * i], 1, max, &ids[i]) &&
+                position_value(t[8 + 3 * i], -1, max, &anchors[i]) &&
+                position_value(t[9 + 3 * i], -max, max, &offsets[i]);
+        ok = ok && ids[0] == story;
+    } else if (ok) {
+        ok = count == 5;
+    }
+    g_strfreev(t);
+    if (!ok) return FALSE;
+    app->feed = feed;
+    app->page = page;
+    app->first_id = first;
+    gtk_combo_box_set_active(GTK_COMBO_BOX(app->feed_picker), feed);
+    if (!open || !load_story(app, story)) return FALSE;
+    app->depth = depth;
+    for (int i = 0; i <= depth; ++i) {
+        app->comment_id[i] = ids[i];
+        app->comment_anchor[i] = anchors[i];
+        app->comment_offset[i] = offsets[i];
+    }
+    /* The open-time check waits for the feed, so it can't repaint the restored discussion. */
+    app->refresh_due = app->check_on_open;
+    select_screen(app, COMMENTS);
+    return TRUE;
+}
+
 static gboolean start(gpointer data) {
     App *app = data;
     app->ready = TRUE;
     app->feed_size = fit_feed(app);
-    render(app, 0);
+    if (restore_position(app)) return FALSE;
+    render(app, app->first_id);
     if (app->check_on_open) refresh_feed(app, FALSE);
     return FALSE;
 }
@@ -1309,7 +1436,7 @@ int main(int argc, char **argv) {
     gtk_window_set_title(GTK_WINDOW(app.window), "HNink");
     gtk_window_set_default_size(GTK_WINDOW(app.window), 650, 850);
 #endif
-    g_signal_connect(app.window, "destroy", G_CALLBACK(gtk_main_quit), 0);
+    g_signal_connect(app.window, "destroy", G_CALLBACK(quit_app), &app);
 
     GtkWidget *stack = gtk_vbox_new(FALSE, 10);
     gtk_container_set_border_width(GTK_CONTAINER(stack), 16);
@@ -1401,6 +1528,7 @@ int main(int argc, char **argv) {
     clear_comment_window(&app);
     g_hash_table_destroy(app.collapsed);
     g_free(app.browser_url);
+    g_free(app.link_url);
     g_free(app.discussion_pending);
     g_free(app.update_text);
     g_free(app.last_output);
