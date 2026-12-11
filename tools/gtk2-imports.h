@@ -122,6 +122,7 @@ void gtk_button_set_relief(void *, int);
 void gtk_button_set_label(void *, const char *);
 GtkWidget *gtk_bin_get_child(void *);
 void gtk_widget_set_size_request(GtkWidget *, gint, gint);
+void gtk_widget_get_size_request(GtkWidget *, gint *, gint *);
 void gtk_widget_set_sensitive(GtkWidget *, gboolean);
 void gtk_widget_destroy(GtkWidget *);
 void gtk_widget_show(GtkWidget *);
@@ -262,6 +263,7 @@ typedef struct {
     int count;
 } GdkEventExpose;
 guint g_timeout_add(guint, GSourceFunc, gpointer);
+guint g_timeout_add_seconds(guint, GSourceFunc, gpointer);
 void cairo_set_operator(cairo_t *, int);
 void gdk_cairo_region(cairo_t *, const void *);
 void gdk_window_process_updates(void *, gboolean);

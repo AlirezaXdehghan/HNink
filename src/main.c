@@ -40,7 +40,7 @@ typedef struct {
 typedef struct {
     const char *backend, *cache;
     GtkWidget *window, *header, *feed_picker, *status, *body, *content;
-    GtkWidget *left, *refresh, *options, *heading, *discussion_book;
+    GtkWidget *left, *refresh, *options, *heading, *discussion_globe, *discussion_book;
     GtkWidget *discussion_save, *scroll_up, *footer, *previous, *next, *page_label;
     GtkWidget *heading_divider, *rail_divider, *status_rail, *update_button;
     GtkAdjustment *reading_position;
@@ -86,7 +86,8 @@ typedef struct {
     guint feed_layout_idle;
     gboolean ready;
     char *last_output, *notice, *article_url, *discussion_text, *discussion_title, *updated;
-    gboolean active, queued, reading_active, no_resume, refresh_due;
+    gboolean active, queued, reading_active, no_resume, refresh_due, reading_pending;
+    int restore_offset;
     char *link_url;
     int reading_revision;
     Task pending;
@@ -117,6 +118,7 @@ static void load_article(GtkWidget *widget, App *app);
 static void bookmark(GtkWidget *widget, App *app);
 static void update_bookmark(App *app);
 static void open_replies(GtkWidget *widget, App *app);
+static const char *reading_link(App *app);
 
 static void open_publisher(GtkWidget *widget, App *app);
 static void clear_comment_window(App *app);
@@ -177,6 +179,8 @@ static void put_position(GString *text, char *piece) {
     g_free(piece);
 }
 
+static char *last_saved_position;
+
 static void save_position(App *app) {
     if (app->no_resume) return;
     gboolean open = app->screen == COMMENTS || (app->screen == ARTICLE && !app->reading_about);
@@ -187,14 +191,25 @@ static void save_position(App *app) {
         for (int i = 0; i <= app->depth; ++i)
             put_position(text, g_strdup_printf("%d %d %d", app->comment_id[i], app->comment_anchor[i],
                 (int)app->comment_offset[i]));
+        /* Reading the story's own article: come back to it, at the same scroll. */
+        gboolean reading = app->screen == ARTICLE && !app->link_url;
+        int offset = reading && app->reading_position ? (int)gtk_adjustment_get_value(app->reading_position) : 0;
+        put_position(text, g_strdup_printf("%d %d", reading, offset));
     }
-    char *path = g_build_filename(app->cache, "position", (void *)0);
-    g_file_set_contents(path, text->str, -1, 0);
-    g_free(path);
+    if (!last_saved_position || !g_str_equal(last_saved_position, text->str)) {
+        char *path = g_build_filename(app->cache, "position", (void *)0);
+        if (g_file_set_contents(path, text->str, -1, 0)) {
+            g_free(last_saved_position);
+            last_saved_position = g_strdup(text->str);
+        }
+        g_free(path);
+    }
     g_string_free(text, TRUE);
 }
 
 static void forget_position(App *app) {
+    g_free(last_saved_position);
+    last_saved_position = 0;
     char *path = g_build_filename(app->cache, "position", (void *)0);
     g_file_set_contents(path, "", -1, 0);
     g_free(path);
@@ -411,7 +426,17 @@ static void clear_content(App *app, gboolean equal_rows) {
     gtk_box_pack_start(GTK_BOX(app->body), app->content, TRUE, TRUE, 0);
 }
 
+/* GTK2 labels can't ask for more height when they wrap, so a wrapped label is sized to the
+   width it is given. Without this, its second line paints over the control below it. */
+static void wrapped_label_allocated(GtkWidget *widget, GtkAllocation *area, gpointer data) {
+    (void)data;
+    int width = 0;
+    gtk_widget_get_size_request(widget, &width, 0);
+    if (area->width > 1 && width != area->width) gtk_widget_set_size_request(widget, area->width, -1);
+}
+
 static void wrap(GtkWidget *widget) {
+    g_signal_connect(widget, "size-allocate", G_CALLBACK(wrapped_label_allocated), 0);
     gtk_label_set_line_wrap(GTK_LABEL(widget), TRUE);
     gtk_label_set_line_wrap_mode(GTK_LABEL(widget), PANGO_WRAP_WORD_CHAR);
 }
@@ -441,6 +466,9 @@ static void header(App *app) {
     gboolean has_link = discussion && app->article_url && *app->article_url;
     if (has_link) gtk_widget_show(app->discussion_book);
     else gtk_widget_hide(app->discussion_book);
+    const char *page_link = app->screen == ARTICLE ? reading_link(app) : has_link ? app->article_url : 0;
+    if (page_link && *page_link) gtk_widget_show(app->discussion_globe);
+    else gtk_widget_hide(app->discussion_globe);
     if (discussion) {
         update_bookmark(app);
         gtk_widget_show(app->discussion_save);
@@ -721,8 +749,10 @@ static const char *reading_link(App *app) {
 }
 
 static void open_reader(App *app) {
-    select_screen(app, ARTICLE);
     char *offline = cached_reading(app);
+    /* While the page downloads, don't offer the browser fallback: it would flash up and vanish. */
+    app->reading_pending = !offline;
+    select_screen(app, ARTICLE);
     if (offline) g_free(offline);
     else {
         say(app, app->link_url ? "Downloading the page…" : app->reading_about ? "Downloading the project page…" : "Downloading the publisher page…");
@@ -842,6 +872,37 @@ static void comment_link_clicked(GtkWidget *widget, App *app) {
     open_reader(app);
 }
 
+typedef struct {
+    App *app;
+    GtkAdjustment *scroll;
+    int offset, tries;
+} ScrollRestore;
+
+/* The text view only knows its height after layout, so retry briefly until the offset fits. */
+static gboolean restore_scroll_step(gpointer data) {
+    ScrollRestore *job = data;
+    App *app = job->app;
+    if (app->screen != ARTICLE || app->reading_position != job->scroll || ++job->tries > 30) {
+        app->restore_offset = 0;
+        g_free(job);
+        return FALSE;
+    }
+    double room = gtk_adjustment_get_upper(job->scroll) - gtk_adjustment_get_page_size(job->scroll);
+    if (room < 1) return TRUE;
+    gtk_adjustment_set_value(job->scroll, job->offset < room ? job->offset : room);
+    app->restore_offset = 0;
+    g_free(job);
+    return FALSE;
+}
+
+static void restore_reading_scroll(App *app, GtkAdjustment *scroll) {
+    ScrollRestore *job = g_malloc0(sizeof(*job));
+    job->app = app;
+    job->scroll = scroll;
+    job->offset = app->restore_offset;
+    g_timeout_add(100, restore_scroll_step, job);
+}
+
 static void render_article(App *app) {
     app->reading_position = 0;
     char *output = cached_reading(app);
@@ -869,8 +930,15 @@ static void render_article(App *app) {
     } else {
         app->content = 0;
         clear_content(app, FALSE);
-        message(app, "Readable text appears here when available. "
-            "If it doesn’t, open the page in the Kindle browser or show its link.");
+        if (app->reading_pending) {
+            message(app, "Downloading the page…");
+            g_free(output);
+            gtk_widget_show_all(app->content);
+            pagination(app, 1, 1, FALSE);
+            return;
+        }
+        message(app, "Couldn’t get readable text for this page. "
+            "Open it in the Kindle browser or show its link.");
         GtkWidget *choices = gtk_hbox_new(TRUE, 8);
         gtk_box_pack_start(GTK_BOX(choices), button("Open in browser", G_CALLBACK(open_publisher), app, 0), TRUE, TRUE, 0);
         gtk_box_pack_start(GTK_BOX(choices), button("Show link", G_CALLBACK(show_link), app, 0), TRUE, TRUE, 0);
@@ -880,6 +948,9 @@ static void render_article(App *app) {
     gtk_widget_show_all(app->content);
     if (app->reading_position) show_scroll_controls(app, app->reading_position);
     else pagination(app, 1, 1, FALSE);
+    if (app->reading_position && app->restore_offset > 0) {
+        restore_reading_scroll(app, app->reading_position);
+    }
 }
 
 static void choose_feed(GtkWidget *widget, App *app) {
@@ -1085,8 +1156,10 @@ static void reader_finished(GPid pid, gint status, gpointer data) {
     g_spawn_close_pid(pid);
     if (app->reading_revision == task.revision) app->reading_active = FALSE;
     if (task.revision != app->revision) return;
+    app->reading_pending = FALSE;
     if (status != 0) {
         say(app, task.operation == LOAD_ABOUT ? "Couldn’t load the project page." : "Couldn’t extract the article text.");
+        if (app->screen == ARTICLE) render(app, 0);
         return;
     }
     say(app, "");
@@ -1314,21 +1387,24 @@ static gboolean restore_position(App *app) {
     char **t = g_strsplit(text, " ", -1);
     g_free(text);
     guint count = g_strv_length(t);
-    int version = 0, feed = 0, page = 0, first = 0, open = 0, story = 0, depth = 0;
+    int version = 0, feed = 0, page = 0, first = 0, open = 0, story = 0, depth = 0, reading = 0, scroll = 0;
     int ids[32] = {0}, anchors[32] = {0}, offsets[32] = {0};
     const long long max = 2147483647;
-    gboolean ok = count >= 5 && count <= 103 &&
+    gboolean ok = count >= 5 && count <= 105 &&
         position_value(t[0], 1, 1, &version) && position_value(t[1], 0, 6, &feed) &&
         position_value(t[2], 1, 100000, &page) && position_value(t[3], 0, max, &first) &&
         position_value(t[4], 0, 1, &open);
     if (ok && open) {
         ok = count >= 8 && position_value(t[5], 1, max, &story) && position_value(t[6], 0, 31, &depth) &&
-            count == 7 + 3 * (guint)(depth + 1);
+            (count == 7 + 3 * (guint)(depth + 1) || count == 9 + 3 * (guint)(depth + 1));
         for (int i = 0; ok && i <= depth; ++i)
             ok = position_value(t[7 + 3 * i], 1, max, &ids[i]) &&
                 position_value(t[8 + 3 * i], -1, max, &anchors[i]) &&
                 position_value(t[9 + 3 * i], -max, max, &offsets[i]);
         ok = ok && ids[0] == story;
+        if (ok && count == 9 + 3 * (guint)(depth + 1))
+            ok = position_value(t[7 + 3 * (depth + 1)], 0, 1, &reading) &&
+                position_value(t[8 + 3 * (depth + 1)], 0, max, &scroll);
     } else if (ok) {
         ok = count == 5;
     }
@@ -1347,7 +1423,25 @@ static gboolean restore_position(App *app) {
     }
     /* The open-time check waits for the feed, so it can't repaint the restored discussion. */
     app->refresh_due = app->check_on_open;
-    select_screen(app, COMMENTS);
+    if (reading) {
+        app->reading_about = FALSE;
+        set_link(app, 0);
+        app->restore_offset = scroll;
+        open_reader(app);
+    } else {
+        select_screen(app, COMMENTS);
+    }
+    return TRUE;
+}
+
+/* Keep the position current while reading, so any exit (browser, power, a killed app) resumes
+   at the same article, scroll and comment thread. */
+static gboolean autosave_position(gpointer data) {
+    App *app = data;
+    if (app->screen == COMMENTS) remember_comment_position(app);
+    /* Until the article is on screen and scrolled back, its offset would overwrite the saved one. */
+    if (app->screen == ARTICLE && (!app->reading_position || app->restore_offset > 0)) return TRUE;
+    if (app->screen == COMMENTS || app->screen == ARTICLE) save_position(app);
     return TRUE;
 }
 
@@ -1453,6 +1547,8 @@ int main(int argc, char **argv) {
     gtk_box_pack_end(GTK_BOX(app.header), app.scroll_up, FALSE, FALSE, 0);
     app.discussion_save = action(ICON_SAVE, "Save story", G_CALLBACK(bookmark), &app, 0);
     gtk_box_pack_end(GTK_BOX(app.header), app.discussion_save, FALSE, FALSE, 0);
+    app.discussion_globe = action(ICON_GLOBE, "Open article in browser", G_CALLBACK(open_publisher), &app, 0);
+    gtk_box_pack_end(GTK_BOX(app.header), app.discussion_globe, FALSE, FALSE, 0);
     app.discussion_book = action(ICON_BOOK, "Read article", G_CALLBACK(load_article), &app, 0);
     gtk_box_pack_end(GTK_BOX(app.header), app.discussion_book, FALSE, FALSE, 0);
     app.options = action(ICON_GEAR, "Settings", G_CALLBACK(show_options), &app, 0);
@@ -1513,6 +1609,7 @@ int main(int argc, char **argv) {
     gtk_widget_show_all(app.window);
     header(&app);
     g_idle_add(start, &app);
+    g_timeout_add_seconds(2, autosave_position, &app);
     gtk_main();
     if (app.account_watch) g_source_remove(app.account_watch);
     g_free(app.username);
