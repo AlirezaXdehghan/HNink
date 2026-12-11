@@ -466,7 +466,8 @@ static void header(App *app) {
     gboolean has_link = discussion && app->article_url && *app->article_url;
     if (has_link) gtk_widget_show(app->discussion_book);
     else gtk_widget_hide(app->discussion_book);
-    const char *page_link = app->screen == ARTICLE ? reading_link(app) : has_link ? app->article_url : 0;
+    /* The globe appears only once the reader is open, not on the discussion. */
+    const char *page_link = app->screen == ARTICLE ? reading_link(app) : 0;
     if (page_link && *page_link) gtk_widget_show(app->discussion_globe);
     else gtk_widget_hide(app->discussion_globe);
     if (discussion) {

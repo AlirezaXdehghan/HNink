@@ -1,4 +1,4 @@
-project('hnink', 'c', version: '0.99.0-beta.1', default_options: ['c_std=c11', 'warning_level=2'])
+project('hnink', 'c', version: '0.99.0-beta.2', default_options: ['c_std=c11', 'warning_level=2'])
 
 add_project_arguments('-DHNINK_VERSION="' + meson.project_version() + '"', language: 'c')
 
