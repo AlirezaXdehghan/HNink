@@ -2,8 +2,6 @@
 
 Hacker News for a jailbroken Kindle. It turns pages like a book and caches stories and comments for offline reading.
 
-Tap the top of the page for the menu.
-
 ## Install
 
 You need a jailbroken touchscreen Kindle, Paperwhite 2 or newer, with Scriptlets or KUAL.
