@@ -1,8 +1,8 @@
 # HNink
 
-Hacker News for a jailbroken Kindle. It turns pages like a book, checks for news once when you open it, and leaves the network alone after that.
+Hacker News for a jailbroken Kindle. It turns pages like a book and caches stories and comments for offline reading.
 
-Stories and comments come from the official [Hacker News API](https://github.com/HackerNews/API).
+Tap the top of the page for the menu.
 
 ## Install
 

@@ -39,10 +39,17 @@ typedef struct {
 
 typedef struct {
     const char *backend, *cache;
-    GtkWidget *window, *header, *feed_picker, *status, *body, *content;
+    GtkWidget *window, *root, *stack, *header, *status, *body, *content;
     GtkWidget *left, *refresh, *options, *heading, *discussion_globe, *discussion_book;
-    GtkWidget *discussion_save, *scroll_up, *footer, *previous, *next, *page_label;
-    GtkWidget *heading_divider, *rail_divider, *status_rail, *update_button;
+    GtkWidget *discussion_save, *scroll_up, *footer, *previous, *next, *page_label, *back;
+    /* The strip is always on screen; a tap on it lays the bar over the page. */
+    GtkWidget *strip, *strip_text, *bar, *bar_space, *bar_fold, *feed_tabs, *feed_tab[7];
+    gboolean bar_open;
+    int root_width, root_height;
+    guint root_idle;
+    char *progress;
+    GtkWidget *font_choice[8];
+    gboolean prefetching, prefetch_due;
     GtkAdjustment *reading_position;
     GtkWidget *username_entry, *password_entry, *login_button, *keyboard, *keyboard_keys, *keyboard_entry;
     int keyboard_mode, account_story;
@@ -75,7 +82,7 @@ typedef struct {
     char **comment_lines;
     int comment_count, comment_width;
     guint comment_idle;
-    gboolean comment_restore, comment_geometry_dirty;
+    gboolean comment_restore, comment_geometry_dirty, comment_ahead;
     double comment_offset[32];
     gboolean discussion_saved;
     char *browser_url;
@@ -88,7 +95,7 @@ typedef struct {
     char *last_output, *notice, *article_url, *discussion_text, *discussion_title, *updated;
     gboolean active, queued, reading_active, no_resume, refresh_due, reading_pending;
     int restore_offset;
-    char *link_url;
+    char *link_url, *reading_text;
     int reading_revision;
     Task pending;
 } App;
@@ -99,7 +106,7 @@ typedef struct {
 } ReaderJob;
 
 static const char *feed_keys[] = {"top", "new", "best", "ask", "show", "jobs", "saved"};
-static const char *feed_names[] = {"Top", "New", "Best", "Ask HN", "Show HN", "Jobs", "Saved"};
+static const char *feed_names[] = {"Top", "New", "Best", "Ask", "Show", "Jobs", "Saved"};
 static const int text_scales[] = {74, 82, 91, 100, 112, 125, 140, 155, 175, 195, 215, 240};
 static const char *font_families[] = {"System", "Serif", "Sans Serif", "Monospace", "Bookerly", "Amazon Ember", "Caecilia"};
 static const char *size_labels[] = {"Feed size", "Comments size", "Article size"};
@@ -107,6 +114,7 @@ enum { FONT_COUNT = sizeof(font_families) / sizeof(font_families[0]), SYSTEM_SIZ
 static const char *scroll_distances[] = {"1 page", "1/2", "1/3", "1/4"};
 static const char loading_comments[] = "Loading comments…";
 static const char loading_comment[] = "…";
+enum { PAGE_MARGIN = 16 };
 enum { TEXT_SIZE_COUNT = sizeof(text_scales) / sizeof(text_scales[0]), FEED_MAX_STORIES = 60, LIST_INSET = 4 };
 enum { SCROLL_DISTANCE_COUNT = sizeof(scroll_distances) / sizeof(scroll_distances[0]) };
 enum { INLINE_COMMENT_DEPTH = 3 };
@@ -123,6 +131,8 @@ static const char *reading_link(App *app);
 static void open_publisher(GtkWidget *widget, App *app);
 static void clear_comment_window(App *app);
 static void stop_discussion_read(App *app);
+static int first_comment_at(App *app, double offset);
+static void show_discussion_update(GtkWidget *, App *);
 static void comment_link_clicked(GtkWidget *, App *);
 static void toggle_comment(GtkWidget *, App *);
 static void jump_comment(GtkWidget *, App *);
@@ -144,14 +154,18 @@ static int number(const char *text) {
     return (int)g_ascii_strtoll(text, 0, 10);
 }
 
+/* The strip names the page, unless there is something to report. */
 static void say(App *app, const char *notice) {
+    char *text = g_strdup(notice && *notice ? notice : 0);
     g_free(app->notice);
-    app->notice = g_strdup(notice);
-    const char *visible = notice && *notice ? notice : app->screen == FEED ? app->updated :
-        app->update_shown ? app->update_text : 0;
-    gtk_label_set_text(GTK_LABEL(app->status), visible ? visible : "");
-    if (app->screen == FEED || app->update_shown || (visible && *visible)) gtk_widget_show(app->status_rail);
-    else gtk_widget_hide(app->status_rail);
+    app->notice = text;
+    const char *status = text ? text : app->screen == FEED && app->updated ? app->updated : "";
+    gtk_label_set_text(GTK_LABEL(app->status), status);
+    if (*status || app->screen == FEED || app->screen == OPTIONS) gtk_widget_show(app->status);
+    else gtk_widget_hide(app->status);
+    const char *page = app->screen == FEED ? feed_names[app->feed] : app->reading_about ? "About HNink" :
+        app->discussion_title ? app->discussion_title : "HNink";
+    gtk_label_set_text(GTK_LABEL(app->strip_text), text ? text : app->update_shown ? app->update_text : page);
 }
 
 /* A newer discussion arrived while a complete one was on screen. Offer it instead of repainting. */
@@ -160,7 +174,6 @@ static void drop_discussion_update(App *app) {
     g_free(app->update_text);
     app->discussion_pending = app->update_text = 0;
     app->update_shown = FALSE;
-    if (app->update_button) gtk_widget_hide(app->update_button);
 }
 
 static int read_setting(App *app, const char *name, int fallback) {
@@ -245,6 +258,8 @@ static void select_screen(App *app, Screen screen) {
     stop_discussion_read(app);
     clear_comment_window(app);
     app->screen = screen;
+    app->bar_open = FALSE;
+    gtk_widget_hide(app->keyboard);
     app->revision++;
     save_position(app);
     reset_output(app);
@@ -336,6 +351,60 @@ static void measure_feed_text(App *app) {
     pango_font_description_free(font);
 }
 
+/* A minimum size. GTK2's own size request is an exact size: text larger than it is drawn over
+   the neighbouring controls. */
+#if defined(GTK_MAJOR_VERSION) && GTK_MAJOR_VERSION >= 3
+static void at_least(GtkWidget *widget, int width, int height) {
+    gtk_widget_set_size_request(widget, width, height);
+}
+#else
+static void grow_request(GtkWidget *widget, GtkRequisition *asked, gpointer data) {
+    (void)data;
+    int width = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "hn-min-width"));
+    int height = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "hn-min-height"));
+    if (asked->width < width) asked->width = width;
+    if (asked->height < height) asked->height = height;
+}
+
+static void at_least(GtkWidget *widget, int width, int height) {
+    gboolean connected = g_object_get_data(G_OBJECT(widget), "hn-min-height") != 0;
+    g_object_set_data(G_OBJECT(widget), "hn-min-width", GINT_TO_POINTER(width));
+    g_object_set_data(G_OBJECT(widget), "hn-min-height", GINT_TO_POINTER(height > 0 ? height : 1));
+    if (!connected) g_signal_connect(widget, "size-request", G_CALLBACK(grow_request), 0);
+    gtk_widget_queue_resize(widget);
+}
+#endif
+
+static int natural_height(GtkWidget *widget) {
+#if defined(GTK_MAJOR_VERSION) && GTK_MAJOR_VERSION >= 3
+    int height = 0;
+    gtk_widget_get_preferred_height(widget, &height, 0);
+    return height;
+#else
+    GtkRequisition requested;
+    gtk_widget_size_request(widget, &requested);
+    return requested.height;
+#endif
+}
+
+/* Choices are outlined, and the current feed is underlined, as in the Kindle's own menus. */
+static void decorate_control(GtkWidget *widget, cairo_t *cr, int x, int y) {
+    GtkAllocation bounds;
+    gtk_widget_get_allocation(widget, &bounds);
+    cairo_save(cr);
+    cairo_set_source_rgb(cr, 0.09, 0.09, 0.09);
+    if (g_object_get_data(G_OBJECT(widget), "hn-outline")) {
+        cairo_set_line_width(cr, 2);
+        cairo_rectangle(cr, x + 1, y + 1, bounds.width - 2, bounds.height - 2);
+        cairo_stroke(cr);
+    }
+    if (g_object_get_data(G_OBJECT(widget), "hn-current")) {
+        cairo_rectangle(cr, x, y + bounds.height - 6, bounds.width, 6);
+        cairo_fill(cr);
+    }
+    cairo_restore(cr);
+}
+
 /* Paint the content directly, with a local inversion on press. */
 static void invert_control(GtkWidget *widget, cairo_t *cr, int x, int y) {
     GtkAllocation bounds;
@@ -353,6 +422,7 @@ static gboolean draw_control(GtkWidget *widget, cairo_t *cr, gpointer data) {
     (void)data;
     GtkWidget *child = gtk_bin_get_child(GTK_BIN(widget));
     if (child) gtk_container_propagate_draw(GTK_CONTAINER(widget), child, cr);
+    decorate_control(widget, cr, 0, 0);
     if (g_object_get_data(G_OBJECT(widget), "hn-selected") || g_object_get_data(G_OBJECT(widget), "hn-pressed"))
         invert_control(widget, cr, 0, 0);
     return TRUE;
@@ -362,15 +432,15 @@ static gboolean expose_control(GtkWidget *widget, GdkEventExpose *event, gpointe
     (void)data;
     GtkWidget *child = gtk_bin_get_child(GTK_BIN(widget));
     if (child) gtk_container_propagate_expose(GTK_CONTAINER(widget), child, event);
-    if (g_object_get_data(G_OBJECT(widget), "hn-selected") || g_object_get_data(G_OBJECT(widget), "hn-pressed")) {
-        GtkAllocation bounds;
-        gtk_widget_get_allocation(widget, &bounds);
-        cairo_t *cr = gdk_cairo_create(event->window);
-        gdk_cairo_region(cr, event->region);
-        cairo_clip(cr);
+    GtkAllocation bounds;
+    gtk_widget_get_allocation(widget, &bounds);
+    cairo_t *cr = gdk_cairo_create(event->window);
+    gdk_cairo_region(cr, event->region);
+    cairo_clip(cr);
+    decorate_control(widget, cr, bounds.x, bounds.y);
+    if (g_object_get_data(G_OBJECT(widget), "hn-selected") || g_object_get_data(G_OBJECT(widget), "hn-pressed"))
         invert_control(widget, cr, bounds.x, bounds.y);
-        cairo_destroy(cr);
-    }
+    cairo_destroy(cr);
     return TRUE;
 }
 #endif
@@ -403,7 +473,7 @@ static GtkWidget *button(const char *text, GCallback callback, App *app, int val
 #else
     g_signal_connect(widget, "expose-event", G_CALLBACK(expose_control), 0);
 #endif
-    gtk_widget_set_size_request(widget, -1, app->tap_size);
+    at_least(widget, 0, app->tap_size);
     return widget;
 }
 
@@ -411,7 +481,7 @@ static GtkWidget *action(Icon icon, const char *name, GCallback callback, App *a
     GtkWidget *widget = button("", callback, app, value);
     gtk_widget_destroy(gtk_bin_get_child(GTK_BIN(widget)));
     gtk_container_add(GTK_CONTAINER(widget), icon_widget(icon, app->icon_size));
-    gtk_widget_set_size_request(widget, app->tap_size, app->tap_size);
+    at_least(widget, app->tap_size, app->tap_size);
     if (name) action_name(widget, name);
     return widget;
 }
@@ -426,8 +496,9 @@ static void clear_content(App *app, gboolean equal_rows) {
     gtk_box_pack_start(GTK_BOX(app->body), app->content, TRUE, TRUE, 0);
 }
 
-/* GTK2 labels can't ask for more height when they wrap, so a wrapped label is sized to the
-   width it is given. Without this, its second line paints over the control below it. */
+/* GTK2 labels can't ask for more height when they wrap, so a wrapped label starts at the width
+   of the page and follows the width it is given. Otherwise its second line paints over the
+   control below it. */
 static void wrapped_label_allocated(GtkWidget *widget, GtkAllocation *area, gpointer data) {
     (void)data;
     int width = 0;
@@ -435,7 +506,16 @@ static void wrapped_label_allocated(GtkWidget *widget, GtkAllocation *area, gpoi
     if (area->width > 1 && width != area->width) gtk_widget_set_size_request(widget, area->width, -1);
 }
 
-static void wrap(GtkWidget *widget) {
+static int body_width(App *app) {
+    GtkAllocation bounds;
+    gtk_widget_get_allocation(app->body, &bounds);
+    return bounds.width;
+}
+
+static void wrap(App *app, GtkWidget *widget) {
+    /* Leaves room for the list inset and a scrollbar. */
+    int width = body_width(app) - app->tap_size;
+    if (width > app->tap_size) gtk_widget_set_size_request(widget, width, -1);
     g_signal_connect(widget, "size-allocate", G_CALLBACK(wrapped_label_allocated), 0);
     gtk_label_set_line_wrap(GTK_LABEL(widget), TRUE);
     gtk_label_set_line_wrap_mode(GTK_LABEL(widget), PANGO_WRAP_WORD_CHAR);
@@ -443,8 +523,57 @@ static void wrap(GtkWidget *widget) {
 
 static void message(App *app, const char *text) {
     GtkWidget *widget = label(text, 0);
-    wrap(widget);
+    wrap(app, widget);
     gtk_box_pack_start(GTK_BOX(app->content), widget, FALSE, TRUE, 12);
+}
+
+/* Page content has windows of its own, and the newest one lands on top of the bar. */
+static void raise_bar(App *app) {
+    void *window = gtk_widget_get_window(app->bar);
+    if (window && (app->bar_open || app->screen == OPTIONS)) gdk_window_raise(window);
+}
+
+static void show_if(GtkWidget *widget, gboolean visible) {
+    if (visible) gtk_widget_show(widget);
+    else gtk_widget_hide(widget);
+}
+
+static void show_bar(App *app) {
+    gboolean settings = app->screen == OPTIONS;
+    show_if(app->bar_fold, !settings);
+    show_if(app->bar, settings || app->bar_open);
+    raise_bar(app);
+    /* Settings isn't a reading page: its bar stays, above the content instead of over it. */
+    if (settings) gtk_widget_set_size_request(app->bar_space, -1, natural_height(app->bar));
+    show_if(app->bar_space, settings);
+    show_if(app->strip, !settings);
+}
+
+static void close_bar(App *app) {
+    if (!app->bar_open) return;
+    app->bar_open = FALSE;
+    show_bar(app);
+}
+
+static void fold_bar(GtkWidget *widget, App *app) {
+    (void)widget;
+    close_bar(app);
+}
+
+static void strip_tapped(GtkWidget *widget, App *app) {
+    if (app->update_shown) {
+        show_discussion_update(widget, app);
+        return;
+    }
+    app->bar_open = TRUE;
+    show_bar(app);
+}
+
+static void mark_feed_tab(App *app) {
+    for (int i = 0; i < 7; ++i) {
+        g_object_set_data(G_OBJECT(app->feed_tab[i]), "hn-current", GINT_TO_POINTER(i == app->feed));
+        gtk_widget_queue_draw(app->feed_tab[i]);
+    }
 }
 
 static void header(App *app) {
@@ -463,54 +592,44 @@ static void header(App *app) {
     }
     if (scrolling || feed) reader_font(app, app->heading, 100, TRUE);
     else gtk_widget_modify_font(app->heading, app->ui_font);
-    gboolean has_link = discussion && app->article_url && *app->article_url;
-    if (has_link) gtk_widget_show(app->discussion_book);
-    else gtk_widget_hide(app->discussion_book);
+    show_if(app->discussion_book, discussion && app->article_url && *app->article_url);
     /* The globe appears only once the reader is open, not on the discussion. */
     const char *page_link = app->screen == ARTICLE ? reading_link(app) : 0;
-    if (page_link && *page_link) gtk_widget_show(app->discussion_globe);
-    else gtk_widget_hide(app->discussion_globe);
-    if (discussion) {
-        update_bookmark(app);
-        gtk_widget_show(app->discussion_save);
-    }
-    else gtk_widget_hide(app->discussion_save);
+    show_if(app->discussion_globe, page_link && *page_link);
+    if (discussion) update_bookmark(app);
+    show_if(app->discussion_save, discussion);
     action_name(app->left, feed ? "Back to Kindle Home" : "Back");
-    if (feed) gtk_widget_show(app->refresh);
-    else gtk_widget_hide(app->refresh);
+    show_if(app->refresh, feed);
+    show_if(app->options, feed);
+    show_if(app->feed_tabs, feed);
+    mark_feed_tab(app);
     GtkWidget *forward = gtk_bin_get_child(GTK_BIN(app->next));
     g_object_set_data(G_OBJECT(forward), "hn-icon", GINT_TO_POINTER(scrolling ? ICON_DOWN : ICON_NEXT));
     gtk_widget_queue_draw(forward);
-    if (scrolling) {
-        gtk_widget_set_sensitive(app->scroll_up, FALSE);
-        gtk_widget_show(app->scroll_up);
-    } else {
-        gtk_widget_hide(app->scroll_up);
-    }
-    if (feed) {
-        gtk_widget_hide(app->heading_divider);
-        gtk_widget_show(app->rail_divider);
-        gtk_widget_show(app->feed_picker);
-        gtk_widget_show(app->previous);
-    } else {
-        gtk_widget_show(app->heading_divider);
-        gtk_widget_hide(app->rail_divider);
-        gtk_widget_hide(app->feed_picker);
-        gtk_widget_hide(app->previous);
-    }
     action_name(app->next, scrolling ? "Scroll down" : "Next page");
-    if (feed) gtk_widget_show(app->options);
-    else gtk_widget_hide(app->options);
+    if (scrolling) gtk_widget_set_sensitive(app->scroll_up, FALSE);
+    show_if(app->scroll_up, scrolling);
+    show_if(app->back, scrolling);
+    show_if(app->previous, feed);
+    show_bar(app);
+}
+
+/* Only a real change, because setting a label lays out the whole window again. */
+static void set_progress(App *app, char *text) {
+    if (!app->progress || !g_str_equal(app->progress, text)) gtk_label_set_text(GTK_LABEL(app->page_label), text);
+    g_free(app->progress);
+    app->progress = text;
 }
 
 static void pagination(App *app, int page, int pages, gboolean visible) {
     if (!visible) {
-        gtk_widget_hide(app->footer);
+        /* The footer holds the way back, so it stays while a page loads. */
+        set_progress(app, g_strdup(""));
+        gtk_widget_set_sensitive(app->next, FALSE);
+        show_if(app->footer, app->screen != OPTIONS);
         return;
     }
-    char *text = g_strdup_printf("%d / %d", page, pages);
-    gtk_label_set_text(GTK_LABEL(app->page_label), text);
-    g_free(text);
+    set_progress(app, g_strdup_printf("%d / %d", page, pages));
     gtk_widget_set_sensitive(app->previous, page > 1);
     gtk_widget_set_sensitive(app->next, page < pages);
     gtk_widget_show(app->footer);
@@ -522,10 +641,16 @@ static void update_scroll_controls(GtkAdjustment *scroll, App *app) {
     double end = gtk_adjustment_get_upper(scroll) - viewport;
     gtk_widget_set_sensitive(app->scroll_up, viewport > 1 && offset > 1);
     gtk_widget_set_sensitive(app->next, viewport > 1 && offset < end - 1);
+    if (viewport <= 1) return;
+    if (app->screen == COMMENTS && app->comment_count) {
+        int at = offset < end - 1 ? first_comment_at(app, offset) + 1 : app->comment_count;
+        set_progress(app, g_strdup_printf("%d / %d", at, app->comment_count));
+    } else if (app->screen == ARTICLE) {
+        set_progress(app, end > 1 ? g_strdup_printf("%d%%", (int)(100 * offset / end)) : g_strdup(""));
+    }
 }
 
 static void show_scroll_controls(App *app, GtkAdjustment *scroll) {
-    gtk_label_set_text(GTK_LABEL(app->page_label), "");
     update_scroll_controls(scroll, app);
     gtk_widget_show(app->footer);
 }
@@ -573,14 +698,7 @@ static int measure_feed_row(App *app) {
     GtkWidget *probe = feed_row(app, sample, TRUE);
     gtk_box_pack_start(GTK_BOX(app->body), probe, FALSE, FALSE, 0);
     gtk_widget_show_all(probe);
-    int height;
-#if defined(GTK_MAJOR_VERSION) && GTK_MAJOR_VERSION >= 3
-    gtk_widget_get_preferred_height(probe, &height, 0);
-#else
-    GtkRequisition requested;
-    gtk_widget_size_request(probe, &requested);
-    height = requested.height;
-#endif
+    int height = natural_height(probe);
     gtk_widget_destroy(probe);
     /* Two measured lines, their gap, insets, and room for the GTK theme. */
     int text_height = app->headline_height + app->metadata_height + 16;
@@ -658,8 +776,7 @@ static void render_list(App *app, char *output, gboolean comments) {
             g_free(app->updated);
             app->updated = *stamp ? g_strdup_printf("Updated %s", stamp) : 0;
             g_free(stamp);
-            if (!app->notice || !*app->notice)
-                gtk_label_set_text(GTK_LABEL(app->status), app->updated ? app->updated : "");
+            say(app, app->notice);
             char *without_stamp = g_strdup_printf("page\t%s\t%s\t\t\n%s",
                 fields[1], fields[2], page_header[1] ? page_header[1] : "");
             g_free(output);
@@ -753,9 +870,10 @@ static void open_reader(App *app) {
     char *offline = cached_reading(app);
     /* While the page downloads, don't offer the browser fallback: it would flash up and vanish. */
     app->reading_pending = !offline;
+    g_free(app->reading_text);
+    app->reading_text = offline;
     select_screen(app, ARTICLE);
-    if (offline) g_free(offline);
-    else {
+    if (!offline) {
         say(app, app->link_url ? "Downloading the page…" : app->reading_about ? "Downloading the project page…" : "Downloading the publisher page…");
         request(app, (Task){app->link_url ? LOAD_LINK : app->reading_about ? LOAD_ABOUT : LOAD_ARTICLE, app->revision, 0, app->story, 0, 0, 0, FALSE});
     }
@@ -813,7 +931,7 @@ static void link_dialog(App *app, const char *address) {
         GTK_DIALOG_MODAL, (const char *)0, (void *)0);
     gtk_dialog_add_action_widget(GTK_DIALOG(dialog), action(ICON_ARROW_LEFT, "Close publisher link", 0, app, 0), GTK_RESPONSE_CLOSE);
     GtkWidget *link = label(address, 0);
-    wrap(link);
+    wrap(app, link);
     gtk_label_set_selectable(GTK_LABEL(link), TRUE);
     gtk_widget_set_size_request(link, 350, -1);
     gtk_container_set_border_width(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), 16);
@@ -906,7 +1024,8 @@ static void restore_reading_scroll(App *app, GtkAdjustment *scroll) {
 
 static void render_article(App *app) {
     app->reading_position = 0;
-    char *output = cached_reading(app);
+    char *output = app->reading_text ? app->reading_text : cached_reading(app);
+    app->reading_text = 0;
     if (app->content) gtk_widget_destroy(app->content);
     if (output && g_str_has_prefix(output, "article\t")) {
         GtkWidget *scroll = gtk_scrolled_window_new(0, 0);
@@ -955,14 +1074,41 @@ static void render_article(App *app) {
 }
 
 static void choose_feed(GtkWidget *widget, App *app) {
-    int feed = gtk_combo_box_get_active(GTK_COMBO_BOX(widget));
-    if (feed < 0 || feed == app->feed || app->screen != FEED) return;
+    int feed = value_of(widget);
+    if (feed == app->feed || app->screen != FEED) {
+        close_bar(app);
+        return;
+    }
     app->page = 1;
     app->first_id = 0;
     app->feed = feed;
+    g_free(app->updated);
+    app->updated = 0;
     app->feed_size = fit_feed(app);
     select_screen(app, FEED);
     if (app->feed != 6 && app->check_on_open) refresh_feed(app, FALSE);
+}
+
+/* One row of feeds, or two when the system font is too large for one. */
+static GtkWidget *make_feed_tabs(App *app, int width) {
+    int wanted = 0;
+    for (int i = 0; i < 7; ++i) {
+        int text = 0;
+        measure_text(app, app->ui_font, feed_names[i], &text, 0);
+        wanted += text + app->icon_size * 2 / 3;
+    }
+    int columns = wanted > width ? 4 : 7;
+    GtkWidget *rows = gtk_vbox_new(FALSE, 4);
+    GtkWidget *row = 0;
+    for (int i = 0; i < 7; ++i) {
+        if (i == 0 || i == columns) {
+            row = gtk_hbox_new(columns == 4, 4);
+            gtk_box_pack_start(GTK_BOX(rows), row, FALSE, TRUE, 0);
+        }
+        app->feed_tab[i] = button(feed_names[i], G_CALLBACK(choose_feed), app, i);
+        gtk_box_pack_start(GTK_BOX(row), app->feed_tab[i], TRUE, TRUE, 0);
+    }
+    return rows;
 }
 
 static gboolean save_setting(App *app, const char *name, int value) {
@@ -1008,6 +1154,7 @@ static void choose_check_on_open(GtkWidget *widget, App *app) {
 static GtkWidget *setting_choice(const char *text, GCallback callback, App *app, int value, gboolean selected) {
     GtkWidget *choice = button(text, callback, app, value);
     g_object_set_data(G_OBJECT(choice), "hn-selected", GINT_TO_POINTER(selected));
+    g_object_set_data(G_OBJECT(choice), "hn-outline", GINT_TO_POINTER(1));
     return choice;
 }
 
@@ -1042,22 +1189,6 @@ static GtkWidget *choice_row(App *app, const char *title) {
     GtkWidget *row = gtk_hbox_new(TRUE, 8);
     gtk_box_pack_start(GTK_BOX(app->content), row, FALSE, TRUE, 0);
     return row;
-}
-
-static GtkWidget *new_picker(void) {
-#if defined(GTK_MAJOR_VERSION) && GTK_MAJOR_VERSION >= 3
-    return gtk_combo_box_text_new();
-#else
-    return gtk_combo_box_new_text();
-#endif
-}
-
-static void picker_append(GtkWidget *picker, const char *text) {
-#if defined(GTK_MAJOR_VERSION) && GTK_MAJOR_VERSION >= 3
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(picker), text);
-#else
-    gtk_combo_box_append_text(GTK_COMBO_BOX(picker), text);
-#endif
 }
 
 #include "typography.h"
@@ -1123,6 +1254,32 @@ static void render(App *app, int anchor) {
         render_options(app);
         break;
     }
+    raise_bar(app);
+}
+
+static void start_prefetch(App *app);
+
+static void prefetch_finished(GPid pid, gint status, gpointer data) {
+    App *app = data;
+    (void)status;
+    g_spawn_close_pid(pid);
+    app->prefetching = FALSE;
+    if (app->prefetch_due) start_prefetch(app);
+}
+
+/* Download the comments and articles of this page and the next, so opening them is instant. */
+static void start_prefetch(App *app) {
+    app->prefetch_due = app->prefetching;
+    if (app->prefetching || app->feed == 6) return;
+    char *page = g_strdup_printf("%d", app->page);
+    char *size = g_strdup_printf("%d", app->feed_size);
+    char *argv[] = {(char *)app->backend, (char *)app->cache, "prefetch", (char *)feed_keys[app->feed], page, size, 0};
+    GPid pid;
+    app->prefetching = g_spawn_async(0, argv, 0, G_SPAWN_DO_NOT_REAP_CHILD |
+        G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, 0, 0, &pid, 0);
+    g_free(page);
+    g_free(size);
+    if (app->prefetching) g_child_watch_add(pid, prefetch_finished, app);
 }
 
 static void finished(GPid pid, gint status, gpointer data) {
@@ -1142,6 +1299,7 @@ static void finished(GPid pid, gint status, gpointer data) {
         }
         if (status == 0 || task.operation == HYDRATE) render(app, current ? task.anchor : app->first_id);
     }
+    if (status == 0 && task.feed == app->feed) start_prefetch(app);
     if (app->queued && !app->active) {
         app->queued = FALSE;
         Task queued = *(Task *)g_object_get_data(G_OBJECT(app->window), "hn-next-task");
@@ -1246,8 +1404,8 @@ static void refresh_feed(App *app, gboolean manual) {
 
 static void refresh_clicked(GtkWidget *widget, App *app) {
     (void)widget;
+    close_bar(app);
     if (app->screen == FEED) refresh_feed(app, TRUE);
-
 }
 
 static gboolean load_story(App *app, int id) {
@@ -1296,6 +1454,7 @@ static void open_replies(GtkWidget *widget, App *app) {
 }
 
 static void navigate(App *app, int delta) {
+    close_bar(app);
     if (app->screen == FEED) {
         int page = app->page + delta;
         if (page < 1 || page > app->pages) return;
@@ -1414,7 +1573,6 @@ static gboolean restore_position(App *app) {
     app->feed = feed;
     app->page = page;
     app->first_id = first;
-    gtk_combo_box_set_active(GTK_COMBO_BOX(app->feed_picker), feed);
     if (!open || !load_story(app, story)) return FALSE;
     app->depth = depth;
     for (int i = 0; i <= depth; ++i) {
@@ -1444,6 +1602,30 @@ static gboolean autosave_position(gpointer data) {
     if (app->screen == ARTICLE && (!app->reading_position || app->restore_offset > 0)) return TRUE;
     if (app->screen == COMMENTS || app->screen == ARTICLE) save_position(app);
     return TRUE;
+}
+
+/* The page and the bar share one GtkLayout, which gives its children no size of its own. */
+static gboolean fit_root(gpointer data) {
+    App *app = data;
+    app->root_idle = 0;
+    GtkAllocation area;
+    gtk_widget_get_allocation(app->root, &area);
+    if (area.width < 2 || (area.width == app->root_width && area.height == app->root_height)) return FALSE;
+    gboolean turned = app->root_width && area.width != app->root_width;
+    app->root_width = area.width;
+    app->root_height = area.height;
+    gtk_layout_set_size(GTK_LAYOUT(app->root), area.width, area.height);
+    gtk_widget_set_size_request(app->stack, area.width, area.height);
+    gtk_widget_set_size_request(app->bar, area.width, -1);
+    /* Settings wraps its text to the page width. */
+    if (turned && app->screen == OPTIONS) select_screen(app, OPTIONS);
+    return FALSE;
+}
+
+static void root_allocated(GtkWidget *widget, GtkAllocation *area, App *app) {
+    (void)widget;
+    if ((area->width != app->root_width || area->height != app->root_height) && !app->root_idle)
+        app->root_idle = g_idle_add(fit_root, app);
 }
 
 static gboolean start(gpointer data) {
@@ -1533,52 +1715,77 @@ int main(int argc, char **argv) {
 #endif
     g_signal_connect(app.window, "destroy", G_CALLBACK(quit_app), &app);
 
-    GtkWidget *stack = gtk_vbox_new(FALSE, 10);
-    gtk_container_set_border_width(GTK_CONTAINER(stack), 16);
-    gtk_container_add(GTK_CONTAINER(app.window), stack);
+    app.root = gtk_layout_new(0, 0);
+    gtk_widget_set_name(app.root, "hnink-paper");
+    gtk_container_add(GTK_CONTAINER(app.window), app.root);
+    g_signal_connect(app.root, "size-allocate", G_CALLBACK(root_allocated), &app);
+    GtkWidget *stack = gtk_vbox_new(FALSE, 6);
+    app.stack = stack;
+    gtk_container_set_border_width(GTK_CONTAINER(stack), PAGE_MARGIN);
+    gtk_layout_put(GTK_LAYOUT(app.root), stack, 0, 0);
+
+    /* One small line at the top of every page. */
+    app.strip = button("", G_CALLBACK(strip_tapped), &app, 0);
+    action_name(app.strip, "Show menu");
+    gtk_widget_destroy(gtk_bin_get_child(GTK_BIN(app.strip)));
+    at_least(app.strip, 0, app.tap_size * 2 / 3);
+    GtkWidget *strip_row = gtk_hbox_new(FALSE, 8);
+    app.strip_text = label("", 0);
+    PangoFontDescription *small = scaled_font(app.ui_font, 83);
+    gtk_widget_modify_font(app.strip_text, small);
+    pango_font_description_free(small);
+    gtk_label_set_ellipsize(GTK_LABEL(app.strip_text), PANGO_ELLIPSIZE_END);
+    gtk_box_pack_start(GTK_BOX(strip_row), app.strip_text, TRUE, TRUE, 4);
+    gtk_box_pack_end(GTK_BOX(strip_row), icon_widget(ICON_DOWN, app.icon_size / 2), FALSE, FALSE, 4);
+    gtk_container_add(GTK_CONTAINER(app.strip), strip_row);
+    gtk_box_pack_start(GTK_BOX(stack), app.strip, FALSE, TRUE, 0);
+    app.bar_space = gtk_vbox_new(FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(stack), app.bar_space, FALSE, TRUE, 0);
+
+    /* The bar has its own window, so it can lie over the page without moving it. */
+    app.bar = gtk_event_box_new();
+    gtk_widget_set_name(app.bar, "hnink-paper");
+    gtk_layout_put(GTK_LAYOUT(app.root), app.bar, 0, 0);
+    GtkWidget *bar_frame = gtk_vbox_new(FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(app.bar), bar_frame);
+    GtkWidget *bar_rows = gtk_vbox_new(FALSE, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(bar_rows), PAGE_MARGIN);
+    gtk_box_pack_start(GTK_BOX(bar_frame), bar_rows, FALSE, TRUE, 0);
+    for (int line = 0; line < 2; ++line)
+        gtk_box_pack_start(GTK_BOX(bar_frame), gtk_hseparator_new(), FALSE, TRUE, 0);
+
     app.header = gtk_hbox_new(FALSE, 12);
     app.left = action(ICON_ARROW_LEFT, "Back to Kindle Home", G_CALLBACK(go_back), &app, 0);
     app.heading = label("HNink", "<span size='x-large' weight='bold'>%s</span>");
     gtk_label_set_ellipsize(GTK_LABEL(app.heading), PANGO_ELLIPSIZE_END);
+    GtkWidget *fold = button("", G_CALLBACK(fold_bar), &app, 0);
+    action_name(fold, "Hide menu");
+    gtk_widget_destroy(gtk_bin_get_child(GTK_BIN(fold)));
+    GtkWidget *fold_row = gtk_hbox_new(FALSE, 8);
+    app.bar_fold = icon_widget(ICON_UP, app.icon_size / 2);
+    gtk_box_pack_start(GTK_BOX(fold_row), app.heading, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(fold_row), app.bar_fold, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(fold), fold_row);
     app.refresh = action(ICON_REFRESH, "Refresh", G_CALLBACK(refresh_clicked), &app, 0);
     gtk_box_pack_start(GTK_BOX(app.header), app.left, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(app.header), app.heading, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(app.header), fold, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(app.header), app.refresh, FALSE, FALSE, 0);
-    app.scroll_up = action(ICON_UP, "Scroll up", G_CALLBACK(turn_page), &app, -1);
-    gtk_box_pack_end(GTK_BOX(app.header), app.scroll_up, FALSE, FALSE, 0);
     app.discussion_save = action(ICON_SAVE, "Save story", G_CALLBACK(bookmark), &app, 0);
     gtk_box_pack_end(GTK_BOX(app.header), app.discussion_save, FALSE, FALSE, 0);
     app.discussion_globe = action(ICON_GLOBE, "Open article in browser", G_CALLBACK(open_publisher), &app, 0);
     gtk_box_pack_end(GTK_BOX(app.header), app.discussion_globe, FALSE, FALSE, 0);
-    app.discussion_book = action(ICON_BOOK, "Read article", G_CALLBACK(load_article), &app, 0);
-    gtk_box_pack_end(GTK_BOX(app.header), app.discussion_book, FALSE, FALSE, 0);
     app.options = action(ICON_GEAR, "Settings", G_CALLBACK(show_options), &app, 0);
     gtk_box_pack_end(GTK_BOX(app.header), app.options, FALSE, FALSE, 0);
-    GtkWidget *header_block = gtk_vbox_new(FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(header_block), app.header, FALSE, TRUE, 0);
-    app.heading_divider = gtk_hseparator_new();
-    gtk_box_pack_start(GTK_BOX(header_block), app.heading_divider, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(stack), header_block, FALSE, TRUE, 0);
-
-    app.status_rail = gtk_hbox_new(FALSE, app.icon_size / 2);
-    app.feed_picker = new_picker();
-    for (unsigned int i = 0; i < sizeof(feed_names) / sizeof(feed_names[0]); ++i)
-        picker_append(app.feed_picker, feed_names[i]);
-    gtk_combo_box_set_active(GTK_COMBO_BOX(app.feed_picker), app.feed);
-    action_name(app.feed_picker, "Feed");
-    g_signal_connect(app.feed_picker, "changed", G_CALLBACK(choose_feed), &app);
-    gtk_widget_set_size_request(app.feed_picker, -1, app.tap_size);
+    gtk_box_pack_start(GTK_BOX(bar_rows), app.header, FALSE, TRUE, 0);
+    int page_width = 650;
+#ifdef __linux__
+    page_width = short_edge;
+#endif
+    app.feed_tabs = make_feed_tabs(&app, page_width - 2 * PAGE_MARGIN);
+    gtk_box_pack_start(GTK_BOX(bar_rows), app.feed_tabs, FALSE, TRUE, 0);
     app.status = label("", 0);
     gtk_label_set_ellipsize(GTK_LABEL(app.status), PANGO_ELLIPSIZE_END);
-    gtk_box_pack_start(GTK_BOX(app.status_rail), app.feed_picker, FALSE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(app.status_rail), app.status, TRUE, TRUE, 0);
-    app.update_button = button("Show", G_CALLBACK(show_discussion_update), &app, 0);
-    action_name(app.update_button, "Show updated comments");
-    gtk_widget_set_no_show_all(app.update_button, TRUE);
-    gtk_box_pack_end(GTK_BOX(app.status_rail), app.update_button, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(stack), app.status_rail, FALSE, TRUE, 0);
-    app.rail_divider = gtk_hseparator_new();
-    gtk_box_pack_start(GTK_BOX(stack), app.rail_divider, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(bar_rows), app.status, FALSE, TRUE, 0);
 
     app.body = gtk_vbox_new(FALSE, 0);
     g_signal_connect(app.body, "size-allocate", G_CALLBACK(feed_body_allocated), &app);
@@ -1587,9 +1794,13 @@ int main(int argc, char **argv) {
     app.previous = action(ICON_BACK, "Previous page", G_CALLBACK(turn_page), &app, -1);
     app.next = action(ICON_NEXT, "Next page", G_CALLBACK(turn_page), &app, 1);
     app.page_label = gtk_label_new("");
+    app.back = action(ICON_ARROW_LEFT, "Back", G_CALLBACK(go_back), &app, 0);
+    app.discussion_book = action(ICON_BOOK, "Read article", G_CALLBACK(load_article), &app, 0);
+    app.scroll_up = action(ICON_UP, "Scroll up", G_CALLBACK(turn_page), &app, -1);
     GtkAccelGroup *keys = gtk_accel_group_new();
     gtk_window_add_accel_group(GTK_WINDOW(app.window), keys);
     gtk_widget_add_accelerator(app.left, "clicked", keys, 0xff1b, 0, 0);
+    gtk_widget_add_accelerator(app.back, "clicked", keys, 0xff1b, 0, 0);
 #ifdef __linux__
     app.page_buttons_watch = watch_page_buttons(&app);
     gtk_window_set_title(GTK_WINDOW(app.window), app.page_buttons_watch
@@ -1603,11 +1814,19 @@ int main(int argc, char **argv) {
     }
     gtk_widget_add_accelerator(app.refresh, "clicked", keys, 0xffc2, 0, 0);
     g_object_unref(keys);
+    gtk_box_pack_start(GTK_BOX(app.footer), app.back, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(app.footer), app.discussion_book, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(app.footer), app.previous, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(app.footer), app.page_label, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(app.footer), app.next, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(app.footer), app.scroll_up, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(stack), app.footer, FALSE, TRUE, 0);
+    /* Docked below Settings instead of inside it, so it never covers the fields. */
+    app.keyboard = gtk_vbox_new(FALSE, 0);
+    gtk_widget_set_no_show_all(app.keyboard, TRUE);
+    gtk_box_pack_end(GTK_BOX(stack), app.keyboard, FALSE, TRUE, 0);
     gtk_widget_show_all(app.window);
+    say(&app, "");
     header(&app);
     g_idle_add(start, &app);
     g_timeout_add_seconds(2, autosave_position, &app);
@@ -1620,6 +1839,7 @@ int main(int argc, char **argv) {
     if (app.button_steps) g_string_free(app.button_steps, TRUE);
 #endif
     if (app.feed_layout_idle) g_source_remove(app.feed_layout_idle);
+    if (app.root_idle) g_source_remove(app.root_idle);
     pango_font_description_free(app.ui_font);
     if (app.project_mark) cairo_surface_destroy(app.project_mark);
     stop_discussion_read(&app);
@@ -1631,6 +1851,8 @@ int main(int argc, char **argv) {
     g_free(app.update_text);
     g_free(app.last_output);
     g_free(app.notice);
+    g_free(app.progress);
+    g_free(app.reading_text);
     g_free(app.article_url);
     g_free(app.discussion_text);
     g_free(app.discussion_title);

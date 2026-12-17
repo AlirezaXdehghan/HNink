@@ -1,25 +1,14 @@
-/* Only the viewport and a small buffer on either side have GTK widgets. */
-enum { COMMENT_BUFFER = 10 };
+/* Only the viewport has GTK widgets at first. The comments around it follow once it is on
+   screen, so a page turn finds them ready. */
+enum { COMMENTS_BEHIND = 3, COMMENTS_AHEAD = 8 };
 
 static GtkWidget *comment_text(App *app, const char *text, int width) {
-    GtkWidget *view = gtk_text_view_new();
-    gtk_text_view_set_editable(GTK_TEXT_VIEW(view), FALSE);
-    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(view), FALSE);
-    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
-    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(view), 0);
-    gtk_text_view_set_right_margin(GTK_TEXT_VIEW(view), 2);
-    PangoFontDescription *font = content_font(app, reader_scale(app, COMMENTS), FALSE);
-    gtk_widget_modify_font(view, font);
-    PangoLayout *layout = gtk_widget_create_pango_layout(view, text);
-    pango_layout_set_font_description(layout, font);
-    pango_layout_set_width(layout, (width > 6 ? width - 6 : 1) * PANGO_SCALE);
-    pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
-    int height = 0;
-    pango_layout_get_pixel_size(layout, 0, &height);
-    g_object_unref(layout);
-    pango_font_description_free(font);
-    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view)), text, -1);
-    gtk_widget_set_size_request(view, -1, height + 6);
+    GtkWidget *view = label(text, 0);
+    gtk_misc_set_alignment(GTK_MISC(view), 0, 0);
+    reader_font(app, view, reader_scale(app, COMMENTS), FALSE);
+    gtk_label_set_line_wrap(GTK_LABEL(view), TRUE);
+    gtk_label_set_line_wrap_mode(GTK_LABEL(view), PANGO_WRAP_WORD_CHAR);
+    gtk_widget_set_size_request(view, width > 6 ? width - 6 : 1, -1);
     return view;
 }
 
@@ -50,7 +39,7 @@ static GtkWidget *comment_action(App *app, Icon icon, const char *name, GCallbac
     GtkWidget *image = gtk_bin_get_child(GTK_BIN(control));
     gtk_widget_set_size_request(image, canvas, canvas);
     g_object_set_data(G_OBJECT(image), "hn-icon-size", GINT_TO_POINTER(canvas));
-    gtk_widget_set_size_request(control, tap, tap);
+    at_least(control, tap, tap);
     return control;
 }
 
@@ -155,6 +144,26 @@ static void clear_comment_window(App *app) {
     app->comment_geometry_dirty = FALSE;
 }
 
+/* Guess the height of comments that were never drawn from the length of their text, so the
+   first page builds only the rows it shows and the scrollbar starts out about right. */
+static void estimate_comments(App *app, int width) {
+    int line = reader_line(app, COMMENTS);
+    /* Floating point: the Kindle build has no helper for integer division by a variable. */
+    double columns = width / (line * 0.4 + 1);
+    if (columns < 1) columns = 1;
+    for (int i = 0; i < app->comment_count; ++i) {
+        CommentRow *item = &app->comment_rows[i];
+        if (item->height) continue;
+        item->height = comment_tap_size(app) + 12;
+        if (item->collapsed || !item->wire) continue;
+        const char *field = item->wire;
+        for (int tab = 0; *field && tab < 3; ++field) tab += *field == '\t';
+        int encoded = 0;
+        while (field[encoded] && field[encoded] != '\t') ++encoded;
+        item->height += line * ((int)(encoded * 0.75 / columns) + 1);
+    }
+}
+
 static int position_comments(App *app) {
     int top = LIST_INSET;
     for (int i = 0; i < app->comment_count; i++) {
@@ -223,30 +232,29 @@ static gboolean update_comment_window(gpointer data) {
     double within = offset - app->comment_rows[anchor].top;
     gboolean resized = app->comment_width != width;
     if (resized) {
-        int estimate = app->tap_size + app->icon_size;
         for (int i = 0; i < app->comment_count; ++i) {
             CommentRow *item = &app->comment_rows[i];
             if (item->widget) gtk_widget_destroy(item->widget);
             item->widget = 0;
-            item->height = estimate;
+            item->height = 0;
         }
         app->comment_width = width;
+        estimate_comments(app, width);
         position_comments(app);
         offset = app->comment_rows[anchor].top + within;
     }
-    int start = first_comment_at(app, offset) - COMMENT_BUFFER;
-    int end = first_comment_at(app, offset + viewport) + COMMENT_BUFFER + 1;
-    if (start < 0) start = 0;
-    if (end > app->comment_count) end = app->comment_count;
+    int start = first_comment_at(app, offset);
+    int end = first_comment_at(app, offset + viewport) + 1;
+    gboolean ahead = app->comment_ahead;
     gboolean measured = FALSE;
     for (int i = 0; i < app->comment_count; ++i) {
         CommentRow *item = &app->comment_rows[i];
-        if (i < start || i >= end) {
+        if (i < start - COMMENTS_BEHIND || i >= end + COMMENTS_AHEAD) {
             if (item->widget) gtk_widget_destroy(item->widget);
             item->widget = 0;
             continue;
         }
-        if (item->widget) continue;
+        if (item->widget || (!ahead && (i < start || i >= end))) continue;
         item->widget = make_comment_row(app, i, width);
         gtk_widget_set_size_request(item->widget, width, -1);
         gtk_layout_put(GTK_LAYOUT(app->comment_layout), item->widget, LIST_INSET, item->top);
@@ -273,9 +281,9 @@ static gboolean update_comment_window(gpointer data) {
         gtk_layout_get_size(GTK_LAYOUT(app->comment_layout), &old_width, &old_height);
         if (old_width != (guint)bounds.width || old_height != (guint)content_height)
             gtk_layout_set_size(GTK_LAYOUT(app->comment_layout), bounds.width, content_height);
-        for (int i = start; i < end; ++i) {
+        for (int i = 0; i < app->comment_count; ++i) {
             CommentRow *item = &app->comment_rows[i];
-            if (item->mounted_top != item->top) {
+            if (item->widget && item->mounted_top != item->top) {
                 gtk_layout_move(GTK_LAYOUT(app->comment_layout), item->widget, LIST_INSET, item->top);
                 item->mounted_top = item->top;
             }
@@ -285,6 +293,11 @@ static gboolean update_comment_window(gpointer data) {
     gtk_adjustment_set_value(app->comment_scroll, offset);
     update_scroll_controls(app->comment_scroll, app);
     if (measured) schedule_comments(app);
+    else if (!ahead && !app->comment_idle) {
+        /* A moment for the screen to update first. */
+        app->comment_ahead = TRUE;
+        app->comment_idle = g_timeout_add(60, update_comment_window, app);
+    }
     return FALSE;
 }
 
@@ -295,6 +308,7 @@ static void schedule_comments(App *app) {
 
 static void comments_scrolled(GtkAdjustment *adjustment, App *app) {
     (void)adjustment;
+    app->comment_ahead = FALSE;
     schedule_comments(app);
 }
 
@@ -320,7 +334,7 @@ static void maintain_comment_widgets(App *app, CommentRow *old, int old_count) {
             row->mounted_top = before->mounted_top;
             before->widget = 0;
         } else {
-            row->height = app->tap_size + app->icon_size;
+            row->height = 0; /* estimated once every row is known */
         }
     }
     g_hash_table_destroy(by_id);
@@ -347,6 +361,7 @@ static void build_discussion_viewport(App *app, int height) {
     g_signal_connect(app->comment_scroll, "changed", G_CALLBACK(comments_scrolled), app);
     g_signal_connect(app->comment_layout, "size-allocate", G_CALLBACK(comments_allocated), app);
     gtk_widget_show_all(scroll);
+    raise_bar(app);
     show_scroll_controls(app, app->comment_scroll);
 }
 
@@ -393,6 +408,8 @@ static void mount_discussion(App *app, const char *output) {
     maintain_comment_widgets(app, old_rows, old_count);
     g_free(old_rows);
     g_strfreev(old_lines);
+    estimate_comments(app, app->comment_width ? app->comment_width : body_width(app));
+    app->comment_ahead = FALSE;
     int content_height = position_comments(app);
     if (!has_comments)
         say(app, *output ? "No comments yet." : "Discussion unavailable. Reopen it to try again.");

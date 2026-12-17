@@ -202,12 +202,12 @@ static gboolean show_account_keyboard(GtkWidget *entry, void *event, App *app) {
 static GtkWidget *account_entry(App *app, const char *name, gboolean password) {
     GtkWidget *row = gtk_hbox_new(FALSE, 8);
     GtkWidget *caption = label(name, 0);
-    gtk_widget_set_size_request(caption, app->tap_size * 2, -1);
+    at_least(caption, app->tap_size * 3, 0);
     GtkWidget *entry = gtk_entry_new();
     gtk_entry_set_width_chars(GTK_ENTRY(entry), 16);
     gtk_entry_set_max_length(GTK_ENTRY(entry), password ? 512 : 64);
     gtk_entry_set_visibility(GTK_ENTRY(entry), !password);
-    gtk_widget_set_size_request(entry, -1, app->tap_size);
+    at_least(entry, 0, app->tap_size);
     action_name(entry, name);
     gtk_box_pack_start(GTK_BOX(row), caption, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(row), entry, TRUE, TRUE, 0);
@@ -221,7 +221,10 @@ static GtkWidget *account_entry(App *app, const char *name, gboolean password) {
 
 static void render_account(App *app) {
     GtkWidget *row = gtk_hbox_new(FALSE, 8);
-    app->username_entry = app->password_entry = app->keyboard_entry = app->keyboard_keys = 0;
+    app->username_entry = app->password_entry = app->keyboard_entry = 0;
+    gtk_widget_hide(app->keyboard);
+    if (app->keyboard_keys) gtk_widget_destroy(app->keyboard_keys);
+    app->keyboard_keys = 0;
     app->keyboard_mode = 0;
     if (app->username) {
         char *identity = g_strdup_printf("Signed in as %s", app->username);
@@ -237,7 +240,4 @@ static void render_account(App *app) {
     gtk_widget_set_sensitive(app->login_button, !app->account_watch);
     gtk_box_pack_end(GTK_BOX(row), app->login_button, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(app->content), row, FALSE, TRUE, 0);
-    app->keyboard = gtk_vbox_new(FALSE, 0);
-    gtk_widget_set_no_show_all(app->keyboard, TRUE);
-    gtk_box_pack_start(GTK_BOX(app->content), app->keyboard, FALSE, TRUE, 0);
 }

@@ -20,6 +20,11 @@ func TestHNAccountPersistsSessionAndAddsFavoriteOnce(t *testing.T) {
 	const username, password, sessionCookie = "read-er", "a + %/& password", "session-cookie"
 	var favorites atomic.Int32
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("User-Agent"), "HNink/") {
+			// What Hacker News does to Go's default agent, whatever the password.
+			io.WriteString(w, `<script src="https://www.google.com/recaptcha/api.js"></script>Validation required.`)
+			return
+		}
 		if r.URL.Path == "/login" {
 			if r.Method != http.MethodPost || r.FormValue("acct") != username || r.FormValue("pw") != password {
 				http.Error(w, "bad login", http.StatusUnauthorized)
@@ -101,5 +106,21 @@ func TestHNAccountPersistsSessionAndAddsFavoriteOnce(t *testing.T) {
 	run([]string{"logout"}, "")
 	if _, ok := a.session(); ok {
 		t.Fatal("logout left the session available")
+	}
+}
+
+func TestLoginExplainsRefusals(t *testing.T) {
+	for page, want := range map[string]string{
+		`Validation required. If this doesn't work, email us`: "CAPTCHA",
+		`Bad login.<br><br>`: "Wrong username or password",
+	} {
+		a := newHNAccount()
+		a.dir = t.TempDir()
+		a.client.Transport = accountTestTransport(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(page))}, nil
+		})
+		if err := a.login(context.Background(), "reader", "secret"); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%q gave %v", page, err)
+		}
 	}
 }

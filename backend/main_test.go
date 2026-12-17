@@ -148,7 +148,7 @@ func TestDiscussionStreamsEveryRootAndPreservesLinkTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	var result bytes.Buffer
-	if err := a.discussion(context.Background(), &result, 20, false); err != nil {
+	if err := a.discussion(context.Background(), &result, 20, 0, false); err != nil {
 		t.Fatal(err)
 	}
 	frames := strings.Split(result.String(), "\n.\n")
@@ -189,13 +189,13 @@ func TestDiscussionRefreshesCachedComments(t *testing.T) {
 	}
 	ctx := context.Background()
 	var out bytes.Buffer
-	if err := a.discussion(ctx, &out, 1, false); err != nil {
+	if err := a.discussion(ctx, &out, 1, 0, false); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := a.getItem(3); got.Text != "reply" || len(got.Kids) != 1 {
+	if got, _ := a.withThread(1).getItem(3); got.Text != "reply" || len(got.Kids) != 1 {
 		t.Fatalf("depth-two comment was not refetched: %+v", got)
 	}
-	if _, ok := a.getItem(4); !ok {
+	if _, ok := a.withThread(1).getItem(4); !ok {
 		t.Fatal("new reply at depth three was not fetched")
 	}
 	mark, ok := load[discussionMark](a.path("discussion", "1"))
@@ -207,7 +207,7 @@ func TestDiscussionRefreshesCachedComments(t *testing.T) {
 	write(a.path("discussion", "1"), mark)
 	counts.hits = map[string]int{}
 	write(a.path("items", "1"), func() item { i, _ := a.getItem(1); i.Fetched = old; return i }())
-	if err := a.discussion(ctx, io.Discard, 1, false); err != nil {
+	if err := a.discussion(ctx, io.Discard, 1, 0, false); err != nil {
 		t.Fatal(err)
 	}
 	if counts.hits["/v0/item/1.json"] != 1 || counts.hits["/v0/item/2.json"] != 0 || counts.hits["/v0/item/3.json"] != 0 {
@@ -215,9 +215,13 @@ func TestDiscussionRefreshesCachedComments(t *testing.T) {
 	}
 	// A changed comment count refetches again.
 	write(a.path("discussion", "1"), discussionMark{Checked: old, Full: time.Now(), Descendants: 2, Kids: []int{2}})
-	write(a.path("items", "2"), item{ID: 2, Text: "old", Kids: []int{3}, Fetched: old})
+	thread := a.withThread(1)
+	thread.saveItem(item{ID: 2, Text: "old", Kids: []int{3}, Fetched: old})
+	if err := thread.saveThread(); err != nil {
+		t.Fatal(err)
+	}
 	counts.hits = map[string]int{}
-	if err := a.discussion(ctx, io.Discard, 1, false); err != nil {
+	if err := a.discussion(ctx, io.Discard, 1, 0, false); err != nil {
 		t.Fatal(err)
 	}
 	if counts.hits["/v0/item/2.json"] != 1 {
@@ -225,7 +229,7 @@ func TestDiscussionRefreshesCachedComments(t *testing.T) {
 	}
 	// An unreadable legacy marker just means not fresh.
 	os.WriteFile(a.path("discussion", "1"), []byte(`"2020-01-01T00:00:00Z"`), 0644)
-	if err := a.discussion(ctx, io.Discard, 1, false); err != nil {
+	if err := a.discussion(ctx, io.Discard, 1, 0, false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -281,7 +285,7 @@ func TestOfflineAndPrune(t *testing.T) {
 	if err := run(ctx, a, io.Discard, []string{"offline", "1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := a.getItem(3); !ok {
+	if _, ok := a.withThread(1).getItem(3); !ok {
 		t.Fatal("offline did not fetch the comment tree")
 	}
 	if err := run(ctx, a, io.Discard, []string{"offline", "99"}); err == nil {
@@ -300,13 +304,16 @@ func TestOfflineAndPrune(t *testing.T) {
 	write(a.path("feeds", "top"), snapshot{IDs: []int{7}})
 	for _, group := range []string{"items", "articles", "discussion"} {
 		for _, id := range []string{"1", "2", "3", "7", "8"} {
-			if path := filepath.Join(a.dir, group, id+".json"); group == "items" && id < "4" {
+			if path := filepath.Join(a.dir, group, id+".json"); group == "items" && id == "1" {
 				os.Chtimes(path, old, old)
 			} else {
 				touch(group, id+".json", old)
 			}
 		}
 	}
+	os.Chtimes(a.path("threads", "1"), old, old)
+	touch("threads", "8.json", time.Now().Add(-8*24*time.Hour))
+	touch("threads", "9.json", time.Now().Add(-6*24*time.Hour))
 	touch("articles", "about.json", old)
 	touch("read", "8.json", old)
 	touch("read", "1.json", old)
@@ -323,7 +330,7 @@ func TestOfflineAndPrune(t *testing.T) {
 		_, err := os.Stat(filepath.Join(a.dir, group, name))
 		return err == nil
 	}
-	for _, name := range []string{"1.json", "2.json", "3.json", "7.json"} {
+	for _, name := range []string{"1.json", "7.json"} {
 		if !exists("items", name) {
 			t.Fatalf("items/%s should be kept", name)
 		}
@@ -331,6 +338,9 @@ func TestOfflineAndPrune(t *testing.T) {
 	if exists("items", "8.json") || exists("articles", "about.json") || exists("read", "8.json") ||
 		exists("items", ".hnink-old") || exists("articles", "2.json") || exists("discussion", "7.json") {
 		t.Fatal("stale files were kept")
+	}
+	if !exists("threads", "1.json") || exists("threads", "8.json") || !exists("threads", "9.json") {
+		t.Fatal("discussions were not pruned by age, or a saved one was lost")
 	}
 	if !exists("articles", "1.json") || !exists("discussion", "1.json") || !exists("read", "9.json") || !exists("read", "1.json") || !exists("read", "7.json") ||
 		!exists("items", ".hnink-new") || !exists(".", "settings.json") || !exists("saved", "5.json") {
@@ -420,7 +430,7 @@ func TestFailedRefetchDoesNotMarkDiscussionLoaded(t *testing.T) {
 	write(a.path("items", "1"), item{ID: 1, Title: "Story", Descendants: 1, Kids: []int{2}, Fetched: old})
 	write(a.path("items", "2"), item{ID: 2, Text: "cached reply", Fetched: old})
 	var out bytes.Buffer
-	if err := a.discussion(context.Background(), &out, 1, false); err != nil {
+	if err := a.discussion(context.Background(), &out, 1, 0, false); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), base64.StdEncoding.EncodeToString([]byte("cached reply"))) {
@@ -447,7 +457,7 @@ func TestUnchangedShortcutExpires(t *testing.T) {
 	}
 	fullAt := time.Now().Add(-10 * time.Minute)
 	setup(fullAt)
-	if err := a.discussion(context.Background(), io.Discard, 1, false); err != nil {
+	if err := a.discussion(context.Background(), io.Discard, 1, 0, false); err != nil {
 		t.Fatal(err)
 	}
 	if counts.hits["/v0/item/2.json"] != 0 {
@@ -457,10 +467,10 @@ func TestUnchangedShortcutExpires(t *testing.T) {
 		t.Fatalf("shortcut renewed the full-refetch time: %+v", mark)
 	}
 	setup(time.Now().Add(-2 * time.Hour))
-	if err := a.discussion(context.Background(), io.Discard, 1, false); err != nil {
+	if err := a.discussion(context.Background(), io.Discard, 1, 0, false); err != nil {
 		t.Fatal(err)
 	}
-	if i, _ := a.getItem(2); i.Text != "edited" {
+	if i, _ := a.withThread(1).getItem(2); i.Text != "edited" {
 		t.Fatal("old full load should refetch comments even when counts match")
 	}
 }

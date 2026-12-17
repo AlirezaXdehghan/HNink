@@ -17,9 +17,11 @@ const (
 	pruneEvery   = 24 * time.Hour
 	pruneMaxAge  = 30 * 24 * time.Hour
 	pruneTempAge = 24 * time.Hour
+	// Discussions are the largest files and most are downloaded ahead, never opened.
+	pruneThreadAge = 7 * 24 * time.Hour
 )
 
-var pruneGroups = []string{"items", "articles", "read", "discussion"}
+var pruneGroups = []string{"items", "articles", "read", "discussion", "threads", "failed"}
 
 func jsonID(name string) (int, bool) {
 	stem, ok := strings.CutSuffix(name, ".json")
@@ -55,7 +57,7 @@ func loadStrict[T any](path string) (data T, found bool, err error) {
 type keepSets struct {
 	items   map[int]bool // everything protected in items/
 	stories map[int]bool // saved and feed story ids, protected in read/
-	saved   map[int]bool // saved ids, protected in articles/ and discussion/
+	saved   map[int]bool // saved ids, protected in articles/, discussion/ and threads/
 }
 
 // pruneKeep decides what must survive; any doubt aborts the prune with an error.
@@ -127,7 +129,7 @@ func (a app) prune(ctx context.Context) error {
 			protected = keep.items
 		case "read":
 			protected = keep.stories
-		case "articles", "discussion":
+		case "articles", "discussion", "threads":
 			protected = keep.saved
 		}
 		a.pruneGroup(ctx, group, protected)
@@ -138,6 +140,10 @@ func (a app) prune(ctx context.Context) error {
 func (a app) pruneGroup(ctx context.Context, group string, keep map[int]bool) {
 	dir := filepath.Join(a.dir, group)
 	entries, _ := os.ReadDir(dir)
+	maxAge := pruneMaxAge
+	if group == "threads" {
+		maxAge = pruneThreadAge
+	}
 	for _, entry := range entries {
 		if ctx.Err() != nil {
 			return
@@ -158,7 +164,7 @@ func (a app) pruneGroup(ctx context.Context, group string, keep map[int]bool) {
 			continue
 		}
 		id, numbered := jsonID(name)
-		if strings.HasSuffix(name, ".json") && since > pruneMaxAge && !(numbered && keep[id]) {
+		if strings.HasSuffix(name, ".json") && since > maxAge && !(numbered && keep[id]) {
 			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}

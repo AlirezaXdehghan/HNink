@@ -98,7 +98,7 @@ static void stepper(App *app, int row, const char *title) {
     app->type_level[row] = indicator;
     app->type_down[row] = down;
     app->type_up[row] = up;
-    gtk_widget_set_size_request(indicator, app->tap_size, -1);
+    at_least(indicator, app->tap_size * 3 / 2, 0);
     gtk_box_pack_start(GTK_BOX(line), caption, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(line), down, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(line), indicator, FALSE, FALSE, 0);
@@ -107,19 +107,34 @@ static void stepper(App *app, int row, const char *title) {
 }
 
 static void choose_font_family(GtkWidget *widget, App *app) {
-    int selected = gtk_combo_box_get_active(GTK_COMBO_BOX(widget));
-    int active = 0, family = 0, index = 0;
-    for (int n = 0; n < FONT_COUNT; ++n) {
-        if (!(app->font_families & (1u << n))) continue;
-        if (index == selected) family = n;
-        if (n == app->typography.family) active = index;
-        ++index;
-    }
-    if (selected < 0 || family == app->typography.family) return;
     Typography next = app->typography;
-    next.family = family;
-    if (save_typography(app, next)) update_typography_preview(app);
-    else gtk_combo_box_set_active(GTK_COMBO_BOX(widget), active);
+    next.family = value_of(widget);
+    if (next.family == app->typography.family || !save_typography(app, next)) return;
+    update_typography_preview(app);
+    select_choice(app->font_choice, FONT_COUNT, widget);
+}
+
+/* Every font is on the page, each written in itself. */
+static void render_fonts(App *app) {
+    GtkWidget *row = 0;
+    int shown = 0;
+    for (int n = 0; n < FONT_COUNT; ++n) {
+        app->font_choice[n] = 0;
+        if (!(app->font_families & (1u << n))) continue;
+        if (shown++ % 2 == 0) {
+            row = gtk_hbox_new(TRUE, 8);
+            gtk_box_pack_start(GTK_BOX(app->content), row, FALSE, TRUE, 0);
+        }
+        GtkWidget *choice = setting_choice(font_families[n], G_CALLBACK(choose_font_family), app, n,
+            n == app->typography.family);
+        PangoFontDescription *font = pango_font_description_copy(app->ui_font);
+        if (n) pango_font_description_set_family(font, font_families[n]);
+        gtk_widget_modify_font(gtk_bin_get_child(GTK_BIN(choice)), font);
+        pango_font_description_free(font);
+        app->font_choice[n] = choice;
+        gtk_box_pack_start(GTK_BOX(row), choice, TRUE, TRUE, 0);
+    }
+    if (shown % 2) gtk_box_pack_start(GTK_BOX(row), gtk_label_new(""), TRUE, TRUE, 0);
 }
 
 static void render_typography(App *app) {
@@ -127,28 +142,14 @@ static void render_typography(App *app) {
         "Article: A quiet moment to read."};
     for (int area = FEED; area <= ARTICLE; ++area) {
         app->typography_preview[area] = label(samples[area], 0);
-        wrap(app->typography_preview[area]);
+        wrap(app, app->typography_preview[area]);
         gtk_box_pack_start(GTK_BOX(app->content), app->typography_preview[area], FALSE, TRUE, 2);
     }
     update_typography_preview(app);
     gtk_box_pack_start(GTK_BOX(app->content), gtk_hseparator_new(), FALSE, TRUE, 0);
 
-    GtkWidget *line = gtk_hbox_new(FALSE, 8);
-    GtkWidget *picker = new_picker();
-    int active = 0, index = 0;
-    for (int n = 0; n < FONT_COUNT; ++n) {
-        if (!(app->font_families & (1u << n))) continue;
-        picker_append(picker, font_families[n]);
-        if (n == app->typography.family) active = index;
-        ++index;
-    }
-    action_name(picker, "Font family");
-    gtk_combo_box_set_active(GTK_COMBO_BOX(picker), active);
-    g_signal_connect(picker, "changed", G_CALLBACK(choose_font_family), app);
-    gtk_widget_set_size_request(picker, -1, app->tap_size);
-    gtk_box_pack_start(GTK_BOX(line), label("Font family", 0), TRUE, TRUE, 0);
-    gtk_box_pack_end(GTK_BOX(line), picker, FALSE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(app->content), line, FALSE, TRUE, 0);
+    message(app, "Font family");
+    render_fonts(app);
 
     stepper(app, BOLD_CONTROL, "Boldness");
     for (int n = FEED; n <= ARTICLE; ++n)

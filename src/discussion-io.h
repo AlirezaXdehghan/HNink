@@ -34,10 +34,9 @@ static void offer_discussion_update(App *app) {
     int added = count_comments(app->discussion_pending) - count_comments(app->last_output);
     g_free(app->update_text);
     app->update_text = added > 0
-        ? g_strdup_printf("%d new comment%s", added, added == 1 ? "" : "s")
-        : g_strdup("Comments updated");
+        ? g_strdup_printf("%d new comment%s. Tap to show.", added, added == 1 ? "" : "s")
+        : g_strdup("Comments updated. Tap to show.");
     app->update_shown = TRUE;
-    gtk_widget_show(app->update_button);
     say(app, "");
 }
 
@@ -120,12 +119,14 @@ static void start_discussion_read(App *app) {
     stop_discussion_read(app);
     say(app, loading_comments);
     char *id = g_strdup_printf("%d", app->comment_id[app->depth]);
-    char *argv[] = {(char *)app->backend, (char *)app->cache, "discussion", id, "cached", 0};
+    char *story = g_strdup_printf("%d", app->story);
+    char *argv[] = {(char *)app->backend, (char *)app->cache, "discussion", id, "cached", story, 0};
     GPid pid;
     gint fd;
     gboolean started = g_spawn_async_with_pipes(0, argv, 0,
         G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_STDERR_TO_DEV_NULL, 0, 0, &pid, 0, &fd, 0, 0);
     g_free(id);
+    g_free(story);
     if (!started) {
         say(app, "Couldn’t read the discussion.");
         return;

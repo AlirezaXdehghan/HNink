@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"html"
@@ -44,7 +45,7 @@ func newHNAccount() hnAccount {
 		base: hnWebsite,
 		dir:  dir,
 		client: &http.Client{
-			Timeout:       6 * time.Second,
+			Timeout:       15 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
@@ -73,6 +74,8 @@ func (a hnAccount) request(ctx context.Context, method, path string, form url.Va
 	if err != nil {
 		return nil, errors.New("Couldn’t open Hacker News.")
 	}
+	// Hacker News answers Go's default agent with a CAPTCHA instead of signing in.
+	req.Header.Set("User-Agent", "HNink/"+version)
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.Header.Set("Origin", a.base)
@@ -123,6 +126,13 @@ func (a hnAccount) login(ctx context.Context, username, password string) error {
 			return errors.New("Couldn’t save the sign-in on this Kindle.")
 		}
 		return nil
+	}
+	page, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	switch {
+	case bytes.Contains(page, []byte("Validation required")):
+		return errors.New("Hacker News wants a CAPTCHA, which HNink can’t show. Try again later.")
+	case bytes.Contains(page, []byte("Bad login")):
+		return errors.New("Wrong username or password.")
 	}
 	return errors.New("Hacker News didn’t sign you in. Check your username and password.")
 }
