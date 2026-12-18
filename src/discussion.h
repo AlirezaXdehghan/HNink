@@ -102,8 +102,12 @@ static GtkWidget *make_comment_row(App *app, int index, int width) {
         gtk_box_pack_start(GTK_BOX(copy), byline, FALSE, TRUE, 0);
     }
     if (!collapsed) {
-        const char *body = item->placeholder_text ? item->placeholder_text : fields[2];
-        gtk_box_pack_start(GTK_BOX(copy), comment_text(app, body, text_width), FALSE, TRUE, 0);
+        if (item->placeholder_text == loading_comment) {
+            gtk_box_pack_start(GTK_BOX(copy), blur_placeholder(app, BLUR_COMMENTS, item->id), FALSE, TRUE, 0);
+        } else {
+            const char *body = item->placeholder_text ? item->placeholder_text : fields[2];
+            gtk_box_pack_start(GTK_BOX(copy), comment_text(app, body, text_width), FALSE, TRUE, 0);
+        }
         char *url_text = decode(columns >= 8 ? parts[7] : 0);
         char **links = g_strsplit(url_text, "\n", -1);
         for (int i = 0; links[i]; ++i) {

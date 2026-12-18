@@ -535,7 +535,8 @@ func (a app) view(w io.Writer, name string, page, size, anchor int) {
 		i, ok := a.getItem(id)
 		rank := num((page-1)*size + n + 1)
 		if !ok {
-			record(w, "row", num(id), rank, "Story not cached", "Refresh to load this page.", "")
+			// No title: the app shows a blurred placeholder until the story arrives.
+			record(w, "row", num(id), rank, "", "", "")
 			continue
 		}
 		if i.Deleted || i.Dead {

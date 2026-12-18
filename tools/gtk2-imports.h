@@ -330,3 +330,15 @@ int cairo_image_surface_get_width(cairo_surface_t *);
 void cairo_surface_destroy(cairo_surface_t *);
 void cairo_mask_surface(cairo_t *, cairo_surface_t *, double, double);
 char *g_path_get_dirname(const char *);
+
+/* Blurred loading placeholders (src/blur.h). */
+#define CAIRO_FORMAT_A8 2
+cairo_surface_t *cairo_image_surface_create(int, int, int);
+cairo_t *cairo_create(cairo_surface_t *);
+cairo_surface_t *cairo_surface_reference(cairo_surface_t *);
+void cairo_surface_flush(cairo_surface_t *);
+void cairo_surface_mark_dirty(cairo_surface_t *);
+unsigned char *cairo_image_surface_get_data(cairo_surface_t *);
+int cairo_image_surface_get_stride(cairo_surface_t *);
+int cairo_image_surface_get_height(cairo_surface_t *);
+void pango_cairo_show_layout(cairo_t *, PangoLayout *);

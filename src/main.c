@@ -112,7 +112,6 @@ static const char *font_families[] = {"System", "Serif", "Sans Serif", "Monospac
 static const char *size_labels[] = {"Feed size", "Comments size", "Article size"};
 enum { FONT_COUNT = sizeof(font_families) / sizeof(font_families[0]), SYSTEM_SIZE = 3 };
 static const char *scroll_distances[] = {"1 page", "1/2", "1/3", "1/4"};
-static const char loading_comments[] = "Loading comments…";
 static const char loading_comment[] = "…";
 enum { PAGE_MARGIN = 16 };
 enum { TEXT_SIZE_COUNT = sizeof(text_scales) / sizeof(text_scales[0]), FEED_MAX_STORIES = 60, LIST_INSET = 4 };
@@ -656,11 +655,13 @@ static void show_scroll_controls(App *app, GtkAdjustment *scroll) {
 }
 
 /* Rules go between stories only: the rail above and the footer below already frame the list. */
+#include "blur.h"
+
 static GtkWidget *feed_row(App *app, const char *const *fields, gboolean divider) {
     int id = number(fields[0]);
     GtkWidget *row = gtk_hbox_new(FALSE, 2);
     GtkWidget *story_button = button("", G_CALLBACK(open_replies), app, id);
-    action_name(story_button, fields[2]);
+    action_name(story_button, *fields[2] ? fields[2] : "Loading story");
     gtk_widget_destroy(gtk_bin_get_child(GTK_BIN(story_button)));
     GtkWidget *rank = label(fields[1], "<span foreground='#333333' size='small'>%s</span>");
     int scale = reader_scale(app, FEED);
@@ -670,11 +671,16 @@ static GtkWidget *feed_row(App *app, const char *const *fields, gboolean divider
     gtk_box_pack_start(GTK_BOX(row), rank, FALSE, TRUE, 0);
     GtkWidget *center = gtk_alignment_new(0, 0.5, 1, 0);
     GtkWidget *copy = gtk_vbox_new(FALSE, 2);
-    GtkWidget *title = label(fields[2], "<span size='large'>%s</span>");
-    reader_font(app, title, scale, !*fields[4]);
-    gtk_widget_set_size_request(title, -1, app->headline_height);
-    gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
-    gtk_box_pack_start(GTK_BOX(copy), title, FALSE, TRUE, 0);
+    /* A story the backend hasn't fetched yet comes with no title: show a blurred one. */
+    if (*fields[2]) {
+        GtkWidget *title = label(fields[2], "<span size='large'>%s</span>");
+        reader_font(app, title, scale, !*fields[4]);
+        gtk_widget_set_size_request(title, -1, app->headline_height);
+        gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
+        gtk_box_pack_start(GTK_BOX(copy), title, FALSE, TRUE, 0);
+    } else {
+        gtk_box_pack_start(GTK_BOX(copy), blur_placeholder(app, BLUR_TITLES, id), FALSE, TRUE, 0);
+    }
     if (*fields[3]) {
         GtkWidget *meta = label(fields[3], "<span foreground='#333333' size='small'>%s</span>");
         reader_font(app, meta, scale, FALSE);

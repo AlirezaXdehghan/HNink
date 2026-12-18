@@ -24,6 +24,8 @@ def library(symbol):
         return "libcairo.so.2"
     if symbol.startswith("atk_"):
         return "libatk-1.0.so.0"
+    if symbol.startswith("pango_cairo_"):
+        return "libpangocairo-1.0.so.0"
     if symbol.startswith("pango_"):
         return "libpango-1.0.so.0"
     if symbol.startswith("gtk_"):

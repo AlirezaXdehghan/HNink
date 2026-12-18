@@ -117,7 +117,7 @@ static void reap_child(GPid pid, gint status, gpointer data) {
 
 static void start_discussion_read(App *app) {
     stop_discussion_read(app);
-    say(app, loading_comments);
+    say(app, 0);
     char *id = g_strdup_printf("%d", app->comment_id[app->depth]);
     char *story = g_strdup_printf("%d", app->story);
     char *argv[] = {(char *)app->backend, (char *)app->cache, "discussion", id, "cached", story, 0};
