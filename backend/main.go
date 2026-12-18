@@ -983,13 +983,22 @@ func main() {
 		timeout = 2 * time.Minute
 	case "prefetch":
 		timeout = 4 * time.Minute
-	case "login", "favorite":
+	case "login", "favorite", "update-check":
 		timeout = 30 * time.Second
+	case "update-install":
+		timeout = 10 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	a := app{dir: os.Args[1], api: apiBase, search: searchBase, client: newAPIClient()}
 	if runAccount(ctx, newHNAccount(), os.Stdout, os.Stdin, os.Args[2:]) {
+		return
+	}
+	if os.Args[2] == "update-check" || os.Args[2] == "update-install" {
+		if err := runUpdate(ctx, os.Stdout, os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		return
 	}
 	if err := run(ctx, a, os.Stdout, os.Args[2:]); err != nil {
