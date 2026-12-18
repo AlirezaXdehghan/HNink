@@ -12,6 +12,8 @@ fi
 mkdir -p "$cache"
 exec >>"$cache/launch.log" 2>&1
 echo "--- $(date) HNink launch"
+# The previous version, kept by an update until the new one has started.
+rm -rf "$app.old" 2>/dev/null || true
 
 # Problems go on the Kindle screen as well as in the log, so a tap never silently does nothing.
 fail() {
@@ -51,6 +53,11 @@ echo "$version, kernel $(uname -r), UI $(basename "$ui")"
 
 exit_status=0
 "$ui" "$app/hnink-data" "$cache" || exit_status=$?
+# 11: an update replaced the app folder. Start again from the new launcher.
+if [ "$exit_status" -eq 11 ]; then
+    echo "Restarting after an update"
+    exec sh "$app/launch.sh"
+fi
 if [ "$exit_status" -eq 10 ]; then
     lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home || true
     exit 0

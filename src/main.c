@@ -1198,6 +1198,7 @@ static GtkWidget *choice_row(App *app, const char *title) {
 }
 
 #include "typography.h"
+#include "update.h"
 
 static void render_options(App *app) {
     if (app->content) gtk_widget_destroy(app->content);
@@ -1229,6 +1230,9 @@ static void render_options(App *app) {
     app->check_choice[1] = setting_choice("Off", G_CALLBACK(choose_check_on_open), app, 0, !app->check_on_open);
     gtk_box_pack_start(GTK_BOX(checks), app->check_choice[0], TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(checks), app->check_choice[1], TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(list), gtk_hseparator_new(), FALSE, TRUE, 0);
+
+    render_updates(app);
     gtk_box_pack_start(GTK_BOX(list), gtk_hseparator_new(), FALSE, TRUE, 0);
 
     section(app, "Hacker News account");
