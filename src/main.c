@@ -82,7 +82,7 @@ typedef struct {
     char **comment_lines;
     int comment_count, comment_width;
     guint comment_idle;
-    gboolean comment_restore, comment_geometry_dirty, comment_ahead;
+    gboolean comment_restore, comment_geometry_dirty, comment_ahead, comment_remeasure;
     double comment_offset[32];
     gboolean discussion_saved;
     char *browser_url;
@@ -119,6 +119,8 @@ enum { SCROLL_DISTANCE_COUNT = sizeof(scroll_distances) / sizeof(scroll_distance
 enum { INLINE_COMMENT_DEPTH = 3 };
 
 static void render(App *app, int anchor);
+static gboolean strip_wanted(App *app);
+static void show_if(GtkWidget *widget, gboolean visible);
 static void request(App *app, Task task);
 static void refresh_feed(App *app, gboolean manual);
 static void load_article(GtkWidget *widget, App *app);
@@ -165,6 +167,7 @@ static void say(App *app, const char *notice) {
     const char *page = app->screen == FEED ? feed_names[app->feed] : app->reading_about ? "About HNink" :
         app->discussion_title ? app->discussion_title : "HNink";
     gtk_label_set_text(GTK_LABEL(app->strip_text), text ? text : app->update_shown ? app->update_text : page);
+    show_if(app->strip, strip_wanted(app));
 }
 
 /* A newer discussion arrived while a complete one was on screen. Offer it instead of repainting. */
@@ -537,6 +540,14 @@ static void show_if(GtkWidget *widget, gboolean visible) {
     else gtk_widget_hide(widget);
 }
 
+/* The title strip opens the menu bar, which only the feed has. On a story it appears just to
+   carry a notice or an offer of newer comments. */
+static gboolean strip_wanted(App *app) {
+    if (app->screen == OPTIONS) return FALSE;
+    if (app->screen == FEED) return TRUE;
+    return app->update_shown || (app->notice && *app->notice);
+}
+
 static void show_bar(App *app) {
     gboolean settings = app->screen == OPTIONS;
     show_if(app->bar_fold, !settings);
@@ -545,7 +556,7 @@ static void show_bar(App *app) {
     /* Settings isn't a reading page: its bar stays, above the content instead of over it. */
     if (settings) gtk_widget_set_size_request(app->bar_space, -1, natural_height(app->bar));
     show_if(app->bar_space, settings);
-    show_if(app->strip, !settings);
+    show_if(app->strip, strip_wanted(app));
 }
 
 static void close_bar(App *app) {
@@ -564,6 +575,7 @@ static void strip_tapped(GtkWidget *widget, App *app) {
         show_discussion_update(widget, app);
         return;
     }
+    if (app->screen != FEED) return;
     app->bar_open = TRUE;
     show_bar(app);
 }
@@ -1745,8 +1757,8 @@ int main(int argc, char **argv) {
     gtk_widget_modify_font(app.strip_text, small);
     pango_font_description_free(small);
     gtk_label_set_ellipsize(GTK_LABEL(app.strip_text), PANGO_ELLIPSIZE_END);
-    gtk_box_pack_start(GTK_BOX(strip_row), app.strip_text, TRUE, TRUE, 4);
-    gtk_box_pack_end(GTK_BOX(strip_row), icon_widget(ICON_DOWN, app.icon_size / 2), FALSE, FALSE, 4);
+    gtk_box_pack_start(GTK_BOX(strip_row), app.strip_text, FALSE, TRUE, 4);
+    gtk_box_pack_start(GTK_BOX(strip_row), icon_widget(ICON_DOWN, app.icon_size / 2), FALSE, FALSE, 4);
     gtk_container_add(GTK_CONTAINER(app.strip), strip_row);
     gtk_box_pack_start(GTK_BOX(stack), app.strip, FALSE, TRUE, 0);
     app.bar_space = gtk_vbox_new(FALSE, 0);
@@ -1781,9 +1793,7 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(app.header), fold, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(app.header), app.refresh, FALSE, FALSE, 0);
     app.discussion_save = action(ICON_SAVE, "Save story", G_CALLBACK(bookmark), &app, 0);
-    gtk_box_pack_end(GTK_BOX(app.header), app.discussion_save, FALSE, FALSE, 0);
     app.discussion_globe = action(ICON_GLOBE, "Open article in browser", G_CALLBACK(open_publisher), &app, 0);
-    gtk_box_pack_end(GTK_BOX(app.header), app.discussion_globe, FALSE, FALSE, 0);
     app.options = action(ICON_GEAR, "Settings", G_CALLBACK(show_options), &app, 0);
     gtk_box_pack_end(GTK_BOX(app.header), app.options, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar_rows), app.header, FALSE, TRUE, 0);
@@ -1826,6 +1836,8 @@ int main(int argc, char **argv) {
     g_object_unref(keys);
     gtk_box_pack_start(GTK_BOX(app.footer), app.back, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(app.footer), app.discussion_book, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(app.footer), app.discussion_save, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(app.footer), app.discussion_globe, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(app.footer), app.previous, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(app.footer), app.page_label, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(app.footer), app.next, FALSE, FALSE, 0);

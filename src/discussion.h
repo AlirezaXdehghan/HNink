@@ -146,6 +146,7 @@ static void clear_comment_window(App *app) {
     app->comment_count = 0;
     app->comment_width = 0;
     app->comment_geometry_dirty = FALSE;
+    app->comment_remeasure = FALSE;
 }
 
 /* Guess the height of comments that were never drawn from the length of their text, so the
@@ -251,6 +252,7 @@ static gboolean update_comment_window(gpointer data) {
     int end = first_comment_at(app, offset + viewport) + 1;
     gboolean ahead = app->comment_ahead;
     gboolean measured = FALSE;
+    gboolean remeasure = app->comment_remeasure;
     for (int i = 0; i < app->comment_count; ++i) {
         CommentRow *item = &app->comment_rows[i];
         if (i < start - COMMENTS_BEHIND || i >= end + COMMENTS_AHEAD) {
@@ -258,12 +260,18 @@ static gboolean update_comment_window(gpointer data) {
             item->widget = 0;
             continue;
         }
-        if (item->widget || (!ahead && (i < start || i >= end))) continue;
-        item->widget = make_comment_row(app, i, width);
-        gtk_widget_set_size_request(item->widget, width, -1);
-        gtk_layout_put(GTK_LAYOUT(app->comment_layout), item->widget, LIST_INSET, item->top);
-        item->mounted_top = item->top;
-        gtk_widget_show_all(item->widget);
+        if (item->widget) {
+            /* After a collapse the rows that stayed carry heights from before the change.
+               Measure them again, or the rows below are placed on top of them. */
+            if (!remeasure) continue;
+        } else {
+            if (!ahead && (i < start || i >= end)) continue;
+            item->widget = make_comment_row(app, i, width);
+            gtk_widget_set_size_request(item->widget, width, -1);
+            gtk_layout_put(GTK_LAYOUT(app->comment_layout), item->widget, LIST_INSET, item->top);
+            item->mounted_top = item->top;
+            gtk_widget_show_all(item->widget);
+        }
         int height = 0;
 #if defined(GTK_MAJOR_VERSION) && GTK_MAJOR_VERSION >= 3
         gtk_widget_get_preferred_height_for_width(item->widget, width, 0, &height);
@@ -277,6 +285,7 @@ static gboolean update_comment_window(gpointer data) {
             measured = TRUE;
         }
     }
+    app->comment_remeasure = FALSE;
 
     if (measured || resized || app->comment_geometry_dirty) {
         app->comment_geometry_dirty = FALSE;
@@ -430,6 +439,7 @@ static void mount_discussion(App *app, const char *output) {
         return;
     }
     app->comment_geometry_dirty = TRUE;
+    app->comment_remeasure = TRUE;
     if (app->comment_idle) {
         g_source_remove(app->comment_idle);
         app->comment_idle = 0;
